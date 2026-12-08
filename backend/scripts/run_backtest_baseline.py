@@ -51,16 +51,28 @@ VARIANTS = (
     "strict_stop3pct",
     "stop_3pct_cd6",
     "stop_3pct_cd12",
+    "legacy_free",
+    "stop_3pct_cd6_free",
+    "entry_z2_cd6",
+    "entry_z25_cd6",
 )
 
 
-def variant_setup(variant: str) -> tuple[dict[str, tuple[str, dict]], Decimal | None, int]:
-    """Return (horizon -> (code, params), stop_loss_pct, stop_cooldown_bars)."""
+def variant_setup(
+    variant: str,
+) -> tuple[dict[str, tuple[str, dict]], Decimal | None, int, tuple[int, int] | None]:
+    """Return (horizon -> (code, params), stop_loss_pct, cooldown_bars, costs).
+
+    `costs` overrides the account fee/slippage when set; the `*_free`
+    variants (zero fees, zero slippage) are diagnostic ceiling runs and
+    are excluded from the best-variant pick.
+    """
     probes: dict[str, tuple[str, dict]] = {
         horizon: (code, dict(params)) for horizon, (code, params) in HORIZON_PROBES.items()
     }
     stop: Decimal | None = None
     cooldown = 0
+    costs: tuple[int, int] | None = None
     if variant == "legacy":
         pass
     elif variant == "stop_2pct":
@@ -77,9 +89,20 @@ def variant_setup(variant: str) -> tuple[dict[str, tuple[str, dict]], Decimal | 
         stop, cooldown = Decimal("3"), 6
     elif variant == "stop_3pct_cd12":
         stop, cooldown = Decimal("3"), 12
+    elif variant == "legacy_free":
+        costs = (0, 0)
+    elif variant == "stop_3pct_cd6_free":
+        stop, cooldown, costs = Decimal("3"), 6, (0, 0)
+    elif variant in ("entry_z2_cd6", "entry_z25_cd6"):
+        stop, cooldown = Decimal("3"), 6
+        ultra_z, short_z = ("-2.0", "-2.5") if variant == "entry_z2_cd6" else ("-2.5", "-3.0")
+        code, params = probes["ultra_short"]
+        probes["ultra_short"] = (code, {**params, "enter_z": ultra_z})
+        code, params = probes["short"]
+        probes["short"] = (code, {**params, "enter_z": short_z})
     else:  # pragma: no cover - variant list is a module constant
         raise ValueError(f"unknown variant: {variant}")
-    return probes, stop, cooldown
+    return probes, stop, cooldown, costs
 
 
 def _fmt(value: Decimal, places: int = 2) -> str:
@@ -159,11 +182,12 @@ async def _run(out_path: Path) -> int:
             )
 
             for variant in VARIANTS:
-                probes, stop_pct, cooldown_bars = variant_setup(variant)
+                probes, stop_pct, cooldown_bars, cost_override = variant_setup(variant)
+                variant_fee, variant_slippage = cost_override or (fee_bps, slippage_bps)
                 config = BacktestConfig(
                     initial_cash=INITIAL_CASH,
-                    fee_bps=Decimal(fee_bps),
-                    slippage_bps=Decimal(slippage_bps),
+                    fee_bps=Decimal(variant_fee),
+                    slippage_bps=Decimal(variant_slippage),
                     stop_loss_pct=stop_pct,
                     stop_cooldown_bars=cooldown_bars,
                 )
@@ -211,10 +235,13 @@ async def _run(out_path: Path) -> int:
         agg["returns"].append(row["return_pct"])
         agg["worst_dd"] = max(agg["worst_dd"], row["max_dd"])
 
-    # best variant = highest mean return across all its runs (legacy included,
-    # so "nothing helps" is reported honestly)
+    # best deployable variant = highest mean return across all its runs
+    # (legacy included, so "nothing helps" is reported honestly; the
+    # diagnostic *_free runs are excluded — they cannot be traded)
     variant_mean: dict[str, Decimal] = {}
     for variant in VARIANTS:
+        if variant.endswith("_free"):
+            continue
         variant_rows = [r["return_pct"] for r in rows if r["variant"] == variant]
         if variant_rows:
             variant_mean[variant] = sum(variant_rows) / len(variant_rows)
@@ -256,6 +283,11 @@ async def _run(out_path: Path) -> int:
     lines.append(
         f"**Best variant by mean return: `{best_variant}` "
         f"({_fmt(variant_mean.get(best_variant, Decimal(0)))}%)**"
+    )
+    lines.append("")
+    lines.append(
+        "`*_free` variants are diagnostic ceiling runs (zero fee/slippage) "
+        "and are excluded from the best-variant pick."
     )
     lines.append("")
     for detail_variant in dict.fromkeys(("legacy", best_variant)):
