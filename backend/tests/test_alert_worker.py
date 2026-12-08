@@ -784,3 +784,61 @@ async def test_exports_csv_json_and_realized_pnl_win_rate(test_engine) -> None:
         assert any(c["method"] == "sendDocument" for c in fake_api.calls)
     finally:
         await tg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_callback_press_is_acked_before_handler_runs(db) -> None:
+    """Telegram expires callback queries in ~30s: ack first, handler second."""
+    fake_api = FakeTelegramAPI()
+    tg = fake_api.client()
+    try:
+        router = handlers.build_router(frozenset({ADMIN_ID}))
+        seen: list[str] = []
+
+        async def probe(session, client, ctx, data):
+            seen.append("handler")
+            await client.send_message(ctx.chat_id, "handler-ran")
+
+        router.callback_exact["diag:probe"] = probe
+
+        handled = await router.dispatch(
+            db,
+            tg,
+            {
+                "update_id": 77,
+                "callback_query": {
+                    "id": "cbq-77",
+                    "from": {"id": ADMIN_ID},
+                    "data": "diag:probe",
+                    "message": {
+                        "message_id": 5,
+                        "chat": {"id": ADMIN_ID, "type": "private"},
+                        "date": int(datetime.now(UTC).timestamp()),
+                    },
+                },
+            },
+        )
+        assert handled is True
+        methods = [c["method"] for c in fake_api.calls]
+        assert methods[0] == "answerCallbackQuery"
+        assert "sendMessage" in methods
+        assert seen == ["handler"]
+    finally:
+        await tg.aclose()
+
+
+def test_update_age_seconds_reads_message_and_callback_dates() -> None:
+    now_ts = 1_800_000_000
+    fresh_msg = {"message": {"date": now_ts - 5}}
+    stale_cb = {
+        "callback_query": {
+            "message": {"date": now_ts - 4000},
+        }
+    }
+    no_date = {"message": {"text": "/start"}}
+
+    assert alert_worker.update_age_seconds(fresh_msg, now_ts) == 5
+    assert alert_worker.update_age_seconds(stale_cb, now_ts) == 4000
+    assert alert_worker.update_age_seconds(no_date, now_ts) is None
+    # Anything beyond the window threshold is droppable backlog.
+    assert alert_worker.update_age_seconds(stale_cb, now_ts) > alert_worker.STALE_UPDATE_SECONDS

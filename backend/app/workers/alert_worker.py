@@ -14,6 +14,7 @@ import logging
 import os
 import signal
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
@@ -28,7 +29,28 @@ from app.models.bot import LiveWindowState
 
 log = logging.getLogger("cts.alert")
 ADVISORY_LOCK_KEY = 7_340_002
+# Callbacks expire in ~30s and answers to hour-old presses/messages are pure
+# noise — anything older than this (backlog accumulated while the window was
+# down) is dropped instead of executed or acked.
+STALE_UPDATE_SECONDS = 180
 _stop = asyncio.Event()
+
+
+def update_age_seconds(upd: dict[str, Any], now_ts: int) -> int | None:
+    """Age of the event behind this update, in seconds (None when unknown)."""
+    ts: object = None
+    msg = upd.get("message")
+    if isinstance(msg, dict):
+        ts = msg.get("date")
+    else:
+        cq = upd.get("callback_query")
+        if isinstance(cq, dict):
+            cq_msg = cq.get("message")
+            if isinstance(cq_msg, dict):
+                ts = cq_msg.get("date")
+    if not isinstance(ts, int):
+        return None
+    return now_ts - ts
 
 
 def _require_role() -> None:
@@ -143,11 +165,18 @@ async def poll_telegram_once(
 
     max_seen = (next_offset - 1) if next_offset else 0
     handled = 0
+    now_ts = int(datetime.now(UTC).timestamp())
 
     for upd in updates:
         upd_id = int(upd.get("update_id", 0))
         if upd_id > max_seen:
             max_seen = upd_id
+        age = update_age_seconds(upd, now_ts)
+        if age is not None and age > STALE_UPDATE_SECONDS:
+            # Backlog from a downtime gap: executing or acking it would only
+            # produce expired-callback errors and confusing late replies.
+            log.info("dropping stale update_id=%d age=%ds", upd_id, age)
+            continue
         try:
             async with session_factory() as session:
                 async with session.begin():
