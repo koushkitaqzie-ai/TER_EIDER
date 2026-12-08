@@ -28,7 +28,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.confirm_paper_only == 'YES')
     name: Public exchange data + PAPER + Telegram
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 360
     environment: paper-live
     env:
       CTS_ENV: production
@@ -76,4 +76,4 @@ jobs:
           TELEGRAM_POLL_TIMEOUT_SECONDS: "10"
           TELEGRAM_MONITOR_INTERVAL_SECONDS: "5"
           TELEGRAM_LIVE_REFRESH_SECONDS: "15"
-        run: python -m scripts.run_live_workers --seconds 150
+        run: python -m scripts.run_live_workers --seconds 20400
