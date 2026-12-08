@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -67,10 +66,22 @@ async def _latest_dataset(session, symbol: str) -> MarketDataset | None:
 
 
 async def main(out_path: Path) -> int:
+    try:
+        return await _run(out_path)
+    except Exception:
+        import traceback
+
+        out_path.write_text(
+            "# Backtest baseline report — FAILED\n\n```\n" + traceback.format_exc() + "\n```\n",
+            encoding="utf-8",
+        )
+        raise
+
+
+async def _run(out_path: Path) -> int:
     database_url = os.environ.get("CTS_DATABASE_URL", "")
     if not database_url:
-        print("CTS_DATABASE_URL is required", file=sys.stderr)
-        return 2
+        raise RuntimeError("CTS_DATABASE_URL is required")
 
     engine = create_async_engine(database_url)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -83,9 +94,7 @@ async def main(out_path: Path) -> int:
         fee_bps, slippage_bps = await _costs(session)
         symbols = await _symbols(session)
         if not symbols:
-            print("watchlist is empty", file=sys.stderr)
-            await engine.dispose()
-            return 1
+            raise RuntimeError("watchlist is empty")
 
         config = BacktestConfig(
             initial_cash=INITIAL_CASH,
