@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import json
 import os
+import traceback
 from typing import Any
 
 from sqlalchemy import select
@@ -114,7 +115,20 @@ def main() -> int:
         help='JSON object, e.g. \'{"ultra_short": {"enter_z": "-2.5"}}\' (defaults to $PARAMS_JSON)',
     )
     args = parser.parse_args()
-    report = asyncio.run(_run(args.params))
+    try:
+        report = asyncio.run(_run(args.params))
+    except Exception:
+        # Logs are not always readable after a failed run: mirror the
+        # traceback into the step summary and a file the workflow
+        # uploads as an artifact on failure.
+        text = traceback.format_exc()
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as handle:
+                handle.write("```\n" + text + "\n```\n")
+        with open("/tmp/plan_params_failure.txt", "w", encoding="utf-8") as handle:
+            handle.write(text)
+        raise
     print(report)
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
