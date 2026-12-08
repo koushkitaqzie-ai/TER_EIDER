@@ -12,7 +12,7 @@ export default function Paper() {
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [plans, setPlans] = useState<PaperPlan[]>([]);
   const [name, setName] = useState("Paper USDT");
-  const [balance, setBalance] = useState("10000");
+  const [balance, setBalance] = useState("50");
   const [error, setError] = useState("");
 
   async function refresh() {

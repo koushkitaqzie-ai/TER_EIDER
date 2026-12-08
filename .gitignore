@@ -8,3 +8,5 @@ __pycache__/
 node_modules/
 dist/
 *.egg-info/
+.pgdata_test/
+google_drive/

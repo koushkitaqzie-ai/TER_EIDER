@@ -224,7 +224,16 @@ def settings_menu_kb(report_5m_mode: str) -> dict[str, Any]:
         [
             [(f"⏱ گزارش ۵ دقیقه‌ای: {mode_lbl}", "st:toggle_5m")],
             [("🚨 وضعیت هشدارهای بحرانی", "st:alerts")],
+            [("🔄 ریست کیف پول آزمایشی", "wal:ask")],
             [("🩺 سلامت اتصال و وضعیت ایمنی", "st:health")],
             [("🏠 بازگشت به منوی اصلی", "nav:main")],
+        ]
+    )
+
+
+def wallet_reset_confirm_kb() -> dict[str, Any]:
+    return kb(
+        [
+            [("✅ تأیید نهایی ریست", "wal:do"), ("❌ انصراف", "wal:cancel")],
         ]
     )
