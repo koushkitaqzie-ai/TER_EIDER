@@ -3,28 +3,32 @@
 این سند فرض می‌کند Codespace روی مخزن `koushkitaqzie-ai/TER_EIDER` از قبل
 ساخته شده و باز است. فقط دستورها را در ترمینال Codespace بزنید.
 
-## ۰. دسترسی‌هایی که برای من (ایجنت) لازم است
+## ۰. چرا من نمی‌توانم روی Codespace شما دستور بزنم (و چه چیزی لازم است)
 
-اگر می‌خواهید من خودم روی Codespace دستور بزنم، دسترسی زیر لازم است؛ چون
-توکن `Pat.txt` فقط به «مخزن» دسترسی دارد و Codespaces جزو این دسترسی نیست:
+با هر سه توکن موجود (fine-grained فعلی، کلاسیک جدید، و توکن خود Arena) یک نتیجه
+گرفتیم:
+
+| بررسی | نتیجه |
+|---|---|
+| `GET /user/codespaces` | `total_count: 0` (هیچ Codespaceای دیده نمی‌شود) |
+| `GET /repos/koushkitaqzie-ai/TER_EIDER/codespaces` | `403 Resource not accessible by integration` |
+| `POST /repos/.../codespaces` | `403` |
+| دسترسی SSH به `app.github.dev` از این سندباکس | بسته است (`000`) |
+
+یعنی مشکل فقط «مجوز توکن» نیست؛ حتی با مجوز، مسیر SSH به Codespace از این محیط
+باز نیست. برای اینکه بتوانم بدون SSH روی Codespace شما دستور اجرا کنم، دسترسی
+**Actions** لازم است (اجرای workflow روی همان Codespace یا runner):
 
 | چیزی که لازم است | از کجا |
 |---|---|
-| `Codespaces: Read and write` (fine-grained) | GitHub → Settings → Developer settings → **Personal access tokens → Fine-grained tokens** → توکن (یا توکن جدید) → **Permissions → Account permissions → Codespaces** = Read and write، سپس **Generate** |
-| یا کلاسیک با scope `codespace` | GitHub → Settings → Developer settings → **Personal access tokens → Tokens (classic)** → Generate new token → تیک `codespace` |
-| و اگر Codespace روی مخزن دیگری است | همان توکن → **Repository access** باید آن مخزن را هم شامل شود |
+| Fine-grained → **Permissions → Account → Codespaces: Read and write** | GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → (توکن) → Generate |
+| Fine-grained → **Permissions → Repository → Actions: Read and write** | همان صفحه، بخش Repository permissions |
+| یا کلاسیک با scopeهای `codespace`, `workflow`, `repo` | Settings → Developer settings → Personal access tokens → Tokens (classic) |
 
-نکته‌های مهم:
-
-1. `gh codespace list` با توکن فعلی **خالی** برمی‌گردد (`total_count: 0`) و
-   `GET /repos/.../codespaces` خطای `403` می‌دهد؛ یعنی این توکن اصلاً مجاز به
-   دیدن یا SSH شدن به Codespaceها نیست — وگرنه Codespace شما در فهرست دیده
-   می‌شد.
-2. حتی با دسترسی درست، SSH از این سندباکس به `app.github.dev` بسته است
-   (فقط `api.github.com` باز است). پس عملاً دو راه می‌ماند:
-   * **شما** دستور زیر را در Codespace بزنید (ساده‌ترین راه، همین پایین)، یا
-   * توکن با دسترسی Actions بسازید تا من اجرا را همان‌جا dispatch/کنترل کنم.
-3. توکن را در چت نفرستید؛ فقط دسترسی را اضافه کنید و بگویید «اضافه شد».
+نکته: وقتی مجوز Codespaces اضافه شود، `GET /user/codespaces` باید
+`total_count ≥ 1` برگرداند؛ تا وقتی `0` است یعنی یا مجوز نیست یا Codespace با
+حساب دیگری ساخته شده یا متوقف/حذف شده است. توکن را در چت نفرستید؛ فقط مجوز را
+اضافه کنید و بگویید «اضافه شد» (فایل `Pat.txt` در درایو هم به‌روز شد).
 
 ## ۱. دستورها در Codespace (۳ خط)
 
