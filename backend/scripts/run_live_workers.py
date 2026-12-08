@@ -140,6 +140,45 @@ async def _stream_worker_output(
             print(f"[{name}] {safe}", flush=True)
 
 
+async def run_sanitized_command(
+    command: tuple[str, ...],
+    *,
+    env: dict[str, str],
+    secrets: tuple[str, ...],
+) -> int:
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        env=env,
+    )
+    assert process.stdout is not None
+    output_task = asyncio.create_task(
+        _stream_worker_output("migration", process.stdout, secrets, frozenset())
+    )
+    return_code = await process.wait()
+    await output_task
+    if return_code != 0:
+        print(f"Database migration failed (exit {return_code}); sensitive connection details were redacted.")
+    return return_code
+
+
+async def run_migrations() -> int:
+    # Do not require Telegram credentials for schema migration, and never pass
+    # them to Alembic. Its output is redacted before reaching the Actions log.
+    get_settings()  # Validate the configured CTS secret and database settings before migration.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in set(BASE_WORKER_ENV) | {"PYTHONPATH", "VIRTUAL_ENV"}
+    }
+    return await run_sanitized_command(
+        (sys.executable, "-m", "alembic", "upgrade", "head"),
+        env=env,
+        secrets=_secret_values(),
+    )
+
+
 async def run_workers(duration: int, config: BotConfig, secrets: tuple[str, ...]) -> int:
     ids = config.admin_ids
     processes: dict[str, asyncio.subprocess.Process] = {}
@@ -211,11 +250,15 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=150)
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--migrate-only", action="store_true")
     args = parser.parse_args()
     if not 60 <= args.seconds <= 210:
         raise SystemExit("--seconds must be between 60 and 210")
 
     try:
+        if args.migrate_only:
+            result = asyncio.run(run_migrations())
+            raise SystemExit(result)
         config, secrets = preflight()
         if args.preflight_only:
             print(f"Preflight passed; PostgreSQL configured; admins={len(config.admin_ids)}; PAPER only.")
