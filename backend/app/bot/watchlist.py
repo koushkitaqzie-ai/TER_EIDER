@@ -72,7 +72,7 @@ async def ensure_default_watchlist(session: AsyncSession) -> list[WatchlistItem]
                     symbol=coin.symbol,
                     base_asset=coin.base,
                     quote_asset="USDT",
-                    exchange_code="binance",
+                    exchange_code="kraken",
                     status="active",
                     is_default=True,
                     display_order=idx,
@@ -167,7 +167,7 @@ async def resolve_symbol_input(session: AsyncSession, raw_input: str) -> SymbolR
 async def add_or_activate_symbol(
     session: AsyncSession,
     symbol: str,
-    exchange_code: str = "binance",
+    exchange_code: str = "kraken",
 ) -> WatchlistItem:
     parts = symbol.upper().split("/")
     base = parts[0]
