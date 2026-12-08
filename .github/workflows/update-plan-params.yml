@@ -42,3 +42,11 @@ jobs:
         run: |
           cd backend
           python -m scripts.update_plan_params
+
+      - name: Upload failure traceback
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan-params-failure
+          path: /tmp/plan_params_failure.txt
+          if-no-files-found: ignore

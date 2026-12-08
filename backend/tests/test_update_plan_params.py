@@ -2,9 +2,14 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 
-from app.models.live import PaperPlanLeg
+from app.core.constants import Environment, PlanStatus
+from app.models.live import PaperPlan, PaperPlanLeg
+from app.models.portfolio import PortfolioPolicy
+from scripts import update_plan_params
 from scripts.update_plan_params import merge_params, parse_params, update_leg_params
+from tests import factories
 
 
 def _leg(horizon: str, symbol: str, params: dict) -> PaperPlanLeg:
@@ -79,3 +84,65 @@ def test_parse_params_shapes_and_errors() -> None:
         parse_params("[]")
     with pytest.raises(ValueError, match="non-empty JSON object"):
         parse_params("{}")
+
+
+async def test_run_end_to_end_persists_changes(session_factory, db) -> None:
+    """_run() merges params against the real (test) database."""
+    owner = await factories.user(db, f"params-{uuid4().hex[:6]}@example.test")
+    acc = await factories.account(db, owner, environment=Environment.PAPER.value)
+    inst = await factories.instrument(db, acc)
+    ds = await factories.dataset_with_bars(db, owner, count=80)
+    policy = PortfolioPolicy(user_id=owner.id, name="default-policy")
+    db.add(policy)
+    await db.flush()
+
+    plan = PaperPlan(
+        user_id=owner.id,
+        account_id=acc.id,
+        policy_id=policy.id,
+        name="Params-Test",
+        timeframe="1h",
+        hypothesis="e2e params update",
+        stop_loss_pct=Decimal("3"),
+        risk_per_trade_pct=Decimal("1"),
+        status=PlanStatus.RUNNING.value,
+    )
+    db.add(plan)
+    await db.flush()
+    db.add(
+        PaperPlanLeg(
+            plan_id=plan.id,
+            dataset_id=ds.id,
+            instrument_id=inst.id,
+            symbol="BTC/USDT",
+            strategy_code="mean_reversion_zscore",
+            strategy_version="1.0.0",
+            params={"enter_z": "-1.5", "period": 12},
+            horizon="ultra_short",
+            spread_bps=Decimal("5"),
+        )
+    )
+    db.add(
+        PaperPlanLeg(
+            plan_id=plan.id,
+            dataset_id=ds.id,
+            instrument_id=inst.id,
+            symbol="BTC/USDT",
+            strategy_code="trend_sma_cross",
+            strategy_version="1.0.0",
+            params={"fast": 20, "slow": 50},
+            horizon="mid",
+            spread_bps=Decimal("5"),
+        )
+    )
+    await db.commit()
+
+    report = await update_plan_params._run('{"ultra_short": {"enter_z": "-2.5"}}')
+    assert "1 leg(s) updated" in report
+
+    async with session_factory() as check:
+        legs = list((await check.execute(select(PaperPlanLeg))).scalars())
+    ultra = next(leg for leg in legs if leg.horizon == "ultra_short")
+    mid = next(leg for leg in legs if leg.horizon == "mid")
+    assert ultra.params == {"enter_z": "-2.5", "period": 12}
+    assert mid.params == {"fast": 20, "slow": 50}
