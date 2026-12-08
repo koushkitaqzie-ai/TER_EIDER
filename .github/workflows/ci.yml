@@ -57,13 +57,13 @@ jobs:
 
       - name: Bytecode compilation check
         working-directory: backend
-        run: python -m compileall -q app migrations tests
+        run: python -m compileall -q app migrations tests scripts
 
       - name: Ruff lint & format check
         working-directory: backend
         run: |
-          ruff check app tests migrations
-          ruff format --check app tests migrations
+          ruff check app tests migrations scripts
+          ruff format --check app tests migrations scripts
 
       - name: Mypy strict typecheck
         working-directory: backend
