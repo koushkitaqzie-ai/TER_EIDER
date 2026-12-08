@@ -5,6 +5,7 @@ jobs cannot be created through the frontend — `marketdata_bootstrap` has to
 enqueue everything a 5-minute scan needs, idempotently.
 """
 
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -109,7 +110,11 @@ async def test_bootstrap_creates_dataset_backfill_and_tail_idempotently(test_eng
         assert backfill.dataset_id == dataset.id
         assert backfill.instrument_id is not None
         assert backfill.range_start is not None
+        # The initial history must reach two years into the past.
+        age = datetime.now(UTC) - backfill.range_start
+        assert age >= timedelta(days=730) - timedelta(hours=1)
         assert backfill.cursor_ts is not None
+        assert backfill.max_batches_per_run >= 36  # one claim covers all ~2y
         tail = (
             await session.execute(select(IngestJob).where(IngestJob.kind == IngestKind.TAIL.value))
         ).scalar_one()
@@ -117,7 +122,7 @@ async def test_bootstrap_creates_dataset_backfill_and_tail_idempotently(test_eng
         assert tail.status == IngestStatus.PENDING.value
 
 
-async def test_bootstrap_skips_backfill_when_history_is_sufficient(test_engine) -> None:
+async def test_bootstrap_skips_backfill_when_history_is_deep(test_engine) -> None:
     factory = await _seed_owner_and_watchlist(test_engine)
     async with factory() as session:
         owner = (await session.execute(select(User).limit(1))).scalar_one()
@@ -147,7 +152,7 @@ async def test_bootstrap_skips_backfill_when_history_is_sufficient(test_engine) 
                 source="binance:public",
                 instrument_id=instrument.id,
                 checksum="seeded",
-                row_count=marketdata_bootstrap.REQUIRED_BARS,
+                row_count=marketdata_bootstrap.BACKFILL_BARS,
             )
         )
         await session.commit()
@@ -155,7 +160,7 @@ async def test_bootstrap_skips_backfill_when_history_is_sufficient(test_engine) 
     stats = await marketdata_bootstrap.ensure_watchlist_market_data(factory)
 
     assert stats["datasets"] == 0
-    assert stats["backfills"] == 0  # history already covers every warm-up
+    assert stats["backfills"] == 0  # the full two-year history is already there
     assert stats["tails"] == 1  # but the series still needs a live tail
 
 
