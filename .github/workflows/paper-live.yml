@@ -81,4 +81,19 @@ jobs:
           TELEGRAM_POLL_TIMEOUT_SECONDS: "10"
           TELEGRAM_MONITOR_INTERVAL_SECONDS: "5"
           TELEGRAM_LIVE_REFRESH_SECONDS: "15"
-        run: python -m scripts.run_live_workers --seconds 21300
+        run: |
+          # Window 1: the script's maximum (20400s = 340 min).
+          python -m scripts.run_live_workers --seconds 20400
+          # Window 2: bridge to just before the next 6-hour cron boundary
+          # (epoch multiples of 21600 = 00:00/06:00/12:00/18:00 UTC) so
+          # consecutive runs chain with ~0 downtime. 120s margin covers
+          # window-2 preflight + teardown before timeout-minutes: 360.
+          now=$(date +%s)
+          next=$(( ((now / 21600) + 1) * 21600 ))
+          remain=$(( next - now - 120 ))
+          if [ "$remain" -gt 20400 ]; then
+            remain=20400
+          fi
+          if [ "$remain" -ge 60 ]; then
+            python -m scripts.run_live_workers --seconds "$remain"
+          fi
