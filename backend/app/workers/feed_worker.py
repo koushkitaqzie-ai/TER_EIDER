@@ -15,15 +15,17 @@ from app.core.constants import (
 )
 from app.core.errors import DomainError, EgressPolicyViolation
 from app.db.session import SessionFactory
+from app.models.bot import WatchlistItem
 from app.models.feed import ExchangeInstrument, IngestJob
 from app.models.live import PaperPlan, PaperPlanLeg
 from app.models.market import MarketDataset
-from app.services import ingest, quotes, reconcile
+from app.services import ingest, marketdata_bootstrap, quotes, reconcile
 from app.services.exchange import registry
 
 log = logging.getLogger("cts.feed")
 WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"
 IDLE_SECONDS = 2
+BOOTSTRAP_INTERVAL_SECONDS = 60
 FORBIDDEN_ENV_PREFIXES = (
     "VAULT_",
     "AWS_SECRET",
@@ -222,6 +224,27 @@ async def _refresh_quotes(last_run):
             .all()
         )
 
+        # Watchlist symbols get live prices too, so the 5-minute scan report
+        # shows fresh quotes instead of falling back to candle closes (and a
+        # leftover stale quote can never block a signal).
+        seen_ids = {row.id for row in rows}
+        watchlist_instruments = list(
+            (
+                await session.execute(
+                    select(ExchangeInstrument)
+                    .join(
+                        WatchlistItem,
+                        (WatchlistItem.symbol == ExchangeInstrument.symbol_internal)
+                        & (WatchlistItem.exchange_code == ExchangeInstrument.exchange_code),
+                    )
+                    .where(WatchlistItem.status == "active")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        rows.extend(row for row in watchlist_instruments if row.id not in seen_ids)
+
     grouped: dict[str, list[ExchangeInstrument]] = {}
     for row in rows:
         grouped.setdefault(row.exchange_code, []).append(row)
@@ -256,9 +279,21 @@ async def main() -> None:
         loop.add_signal_handler(sig, _stop.set)
     await registry.warm_up()
     last_quotes: dict[str, datetime] = {}
+    last_bootstrap = datetime.min.replace(tzinfo=UTC)
     try:
         while not _stop.is_set():
             worked = await _process_one()
+
+            now = datetime.now(UTC)
+            if (now - last_bootstrap).total_seconds() >= BOOTSTRAP_INTERVAL_SECONDS:
+                last_bootstrap = now
+                try:
+                    stats = await marketdata_bootstrap.ensure_watchlist_market_data(SessionFactory)
+                    if stats["sync_jobs"] or stats["datasets"] or stats["backfills"] or stats["tails"]:
+                        log.info("market-data bootstrap enqueued: %s", stats)
+                except Exception:
+                    log.exception("market-data bootstrap failed")
+
             await _refresh_quotes(last_quotes)
             if not worked:
                 try:
