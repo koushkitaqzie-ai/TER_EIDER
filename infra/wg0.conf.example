@@ -1,0 +1,17 @@
+# Dedicated VPN endpoint with a static IP. The feed container routes through
+# this and nothing else. Keys below are placeholders; generate your own with
+# `wg genkey | tee private.key | wg pubkey > public.key`.
+
+[Interface]
+Address = 10.8.0.2/32
+PrivateKey = REPLACE_WITH_CLIENT_PRIVATE_KEY
+DNS = 10.8.0.1
+Table = off
+PostUp   = ip route add default dev wg0 table 51820; ip rule add from 10.8.0.2 table 51820
+PostDown = ip rule del from 10.8.0.2 table 51820
+
+[Peer]
+PublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY
+Endpoint = your.static.ip.here:51820
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25

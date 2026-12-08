@@ -1,0 +1,360 @@
+import hashlib
+import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
+
+from app.core.constants import (
+    REGIME_LOOKBACK_BARS,
+    TIMEFRAME_SECONDS,
+    VOL_LOOKBACK_BARS,
+    DatasetStatus,
+    Environment,
+    OrderSide,
+    OrderType,
+    PlanStatus,
+)
+from app.core.errors import CycleBusy, StaleQuote
+from app.models.live import PaperPlan, PaperPlanLeg, PlanCycle
+from app.models.market import MarketDataset
+from app.models.portfolio import PortfolioPolicy
+from app.models.simulation import DecisionRecord, Instrument, SimulationAccount
+from app.services import (
+    allocator,
+    backtest_service,
+    clustering,
+    equity,
+    paper_service,
+    portfolio_service,
+    quotes,
+    scoring,
+    strategies,
+)
+from app.services import (
+    indicators as ind,
+)
+from app.services.backtest_engine import BarWindow
+from app.services.calibration import family_of
+from app.services.regime import RegimeDetector
+from app.services.simulation_broker import OrderRequest, quantize_down
+from app.services.strategies import Signal
+
+ZERO = Decimal("0")
+
+
+def client_order_id(plan_id: uuid.UUID, symbol: str, bar_ts: datetime, signal: Signal) -> str:
+    raw = f"{plan_id}|{symbol}|{bar_ts.isoformat()}|{signal.value}".encode()
+    return "pp-" + hashlib.sha256(raw).hexdigest()[:40]
+
+
+def last_closed_bar_ts(timeframe: str, now: datetime) -> datetime:
+    step = TIMEFRAME_SECONDS[timeframe]
+    epoch = int(now.timestamp())
+    return datetime.fromtimestamp(epoch - epoch % step - step, tz=UTC)
+
+
+def _record(session, plan, kind, outcome, reason, payload) -> None:
+    session.add(
+        DecisionRecord(
+            account_id=plan.account_id,
+            environment=Environment.PAPER.value,
+            kind=kind,
+            outcome=outcome,
+            reason=reason,
+            payload=payload,
+        )
+    )
+
+
+async def _claim_cycle(session, plan, bar_ts, now):
+    try:
+        existing = (
+            await session.execute(
+                select(PlanCycle)
+                .where(
+                    PlanCycle.plan_id == plan.id,
+                    PlanCycle.bar_ts == bar_ts,
+                )
+                .with_for_update(nowait=True)
+            )
+        ).scalar_one_or_none()
+    except OperationalError as exc:
+        raise CycleBusy(str(plan.id), bar_ts.isoformat()) from exc
+    if existing:
+        return existing
+    cycle = PlanCycle(
+        plan_id=plan.id,
+        bar_ts=bar_ts,
+        status="running",
+        started_at=now,
+        summary={},
+    )
+    session.add(cycle)
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        raise CycleBusy(str(plan.id), bar_ts.isoformat()) from exc
+    return cycle
+
+
+async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
+    now = now or datetime.now(UTC)
+    bar_ts = last_closed_bar_ts(plan.timeframe, now)
+    cycle = await _claim_cycle(session, plan, bar_ts, now)
+    if cycle.status == "completed":
+        return cycle
+    if plan.status != PlanStatus.RUNNING.value:
+        cycle.status = "skipped"
+        cycle.note = f"plan is {plan.status}"
+        cycle.finished_at = datetime.now(UTC)
+        return cycle
+
+    policy = await session.get(PortfolioPolicy, plan.policy_id)
+    account = await session.get(SimulationAccount, plan.account_id)
+    legs = list(
+        (
+            await session.execute(
+                select(PaperPlanLeg)
+                .where(PaperPlanLeg.plan_id == plan.id)
+                .order_by(PaperPlanLeg.symbol, PaperPlanLeg.strategy_code)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    view = await paper_service.account_equity_live(session, account)
+    held = {
+        row["asset"]
+        for row in view["wallets"]
+        if row["asset"] != account.quote_asset and Decimal(row["total"]) > ZERO
+    }
+    counts = {
+        "legs": len(legs),
+        "skipped": 0,
+        "signals": 0,
+        "rejected": 0,
+        "orders": 0,
+    }
+
+    history: dict[str, list] = {}
+    usable: list[PaperPlanLeg] = []
+    for leg in legs:
+        dataset = await session.get(MarketDataset, leg.dataset_id)
+        if dataset.status == DatasetStatus.QUARANTINED.value:
+            counts["skipped"] += 1
+            _record(
+                session,
+                plan,
+                "plan_leg",
+                "skipped",
+                "dataset_quarantined",
+                {"symbol": leg.symbol, "bar_ts": bar_ts.isoformat()},
+            )
+            continue
+        if dataset.last_ts is None or dataset.last_ts < bar_ts:
+            counts["skipped"] += 1
+            _record(
+                session,
+                plan,
+                "plan_leg",
+                "skipped",
+                "bar_not_ingested",
+                {"symbol": leg.symbol, "bar_ts": bar_ts.isoformat()},
+            )
+            continue
+        strategy = strategies.build(leg.strategy_code, leg.strategy_version, leg.params)
+        required = max(strategy.warmup(), REGIME_LOOKBACK_BARS, VOL_LOOKBACK_BARS + 1)
+        bars = await backtest_service.load_recent_bars(session, dataset.id, bar_ts, required)
+        if len(bars) < required or bars[-1].ts != bar_ts:
+            counts["skipped"] += 1
+            _record(
+                session,
+                plan,
+                "plan_leg",
+                "skipped",
+                "insufficient_history",
+                {"symbol": leg.symbol, "bar_ts": bar_ts.isoformat(), "have": len(bars), "need": required},
+            )
+            continue
+        history[leg.symbol] = bars
+        usable.append(leg)
+
+    cluster_of = clustering.clusters_from_closes(
+        {symbol: [bar.close for bar in bars] for symbol, bars in history.items()},
+        REGIME_LOOKBACK_BARS,
+    )
+    state = await equity.portfolio_state(session, account, view)
+    state = equity.with_clusters(state, cluster_of, account.quote_asset)
+
+    candidates: list[scoring.ScoredOpportunity] = []
+    leg_by_key: dict[tuple[str, str], PaperPlanLeg] = {}
+    exits: list[PaperPlanLeg] = []
+
+    for leg in usable:
+        bars = history[leg.symbol]
+        strategy = strategies.build(leg.strategy_code, leg.strategy_version, leg.params)
+        closes = [bar.close for bar in bars]
+        regime = RegimeDetector().replay(closes[-REGIME_LOOKBACK_BARS:]).regime.value
+        in_position = leg.symbol.split("/")[0] in held
+        signal = strategy.decide(BarWindow.at_end(bars), in_position)
+        if signal is Signal.HOLD:
+            continue
+        counts["signals"] += 1
+        if signal is Signal.EXIT and in_position:
+            exits.append(leg)
+            continue
+        if signal is not Signal.ENTER_LONG or in_position:
+            continue
+
+        calibration = await portfolio_service.latest_calibration(
+            session, plan.user_id, leg.symbol, strategy.code, strategy.version
+        )
+        candidate = scoring.Candidate(
+            symbol=leg.symbol,
+            strategy_code=strategy.code,
+            strategy_version=strategy.version,
+            family=family_of(strategy.code),
+            horizon=strategy.horizon,
+            timeframe=plan.timeframe,
+            regime=regime,
+            trade_count=calibration.trade_count if calibration else 0,
+            avg_trade_return_pct=(calibration.avg_trade_return_pct if calibration else ZERO),
+            avg_bars_held=calibration.avg_bars_held if calibration else ZERO,
+            calibration_checksum=calibration.data_checksum if calibration else None,
+            calibration_is_stale=(
+                calibration.is_stale or portfolio_service.calibration_too_old(calibration, policy, now)
+            )
+            if calibration
+            else False,
+            realized_vol_bps=ind.realized_vol_bps(closes[-(VOL_LOOKBACK_BARS + 1) :]),
+            spread_bps=leg.spread_bps,
+            fee_bps=Decimal(account.taker_fee_bps),
+            slippage_bps=Decimal(account.slippage_bps),
+            stop_distance_bps=plan.stop_loss_pct * Decimal("100"),
+        )
+        scored = scoring.score_candidate(candidate, portfolio_service.scoring_policy_of(policy))
+        payload = scored.as_dict() | {
+            "bar_ts": bar_ts.isoformat(),
+            "cluster": cluster_of.get(leg.symbol, leg.symbol),
+        }
+        _record(
+            session,
+            plan,
+            "opportunity_score",
+            "accepted" if scored.accepted else "rejected",
+            scored.reject_code.value if scored.reject_code else None,
+            payload,
+        )
+        if scored.accepted:
+            candidates.append(scored)
+            leg_by_key[(leg.symbol, strategy.code)] = leg
+        else:
+            counts["rejected"] += 1
+
+    for leg in exits:
+        if await _submit(session, plan, account, leg, Signal.EXIT, None, bar_ts, policy, cluster_of):
+            counts["orders"] += 1
+
+    allocations = allocator.allocate(
+        state.equity,
+        state,
+        scoring.rank(candidates),
+        portfolio_service.risk_policy_of(policy),
+        cluster_of,
+        plan.risk_per_trade_pct,
+    )
+    for allocation in allocations:
+        candidate = allocation.opportunity.candidate
+        if allocation.approved_quote <= ZERO:
+            counts["rejected"] += 1
+            _record(
+                session,
+                plan,
+                "allocation",
+                "rejected",
+                allocation.reject_code.value if allocation.reject_code else None,
+                {
+                    "symbol": candidate.symbol,
+                    "bar_ts": bar_ts.isoformat(),
+                    "requested": str(allocation.requested_quote),
+                    "checks": allocation.checks,
+                },
+            )
+            continue
+        leg = leg_by_key[(candidate.symbol, candidate.strategy_code)]
+        if await _submit(
+            session,
+            plan,
+            account,
+            leg,
+            Signal.ENTER_LONG,
+            allocation.approved_quote,
+            bar_ts,
+            policy,
+            cluster_of,
+        ):
+            counts["orders"] += 1
+
+    cycle.status = "completed"
+    cycle.summary = counts
+    cycle.finished_at = datetime.now(UTC)
+    await equity.mark_equity(session, account)
+    return cycle
+
+
+async def _submit(
+    session,
+    plan,
+    account,
+    leg,
+    signal,
+    approved_quote,
+    bar_ts,
+    policy,
+    cluster_of,
+):
+    instrument = await session.get(Instrument, leg.instrument_id)
+    try:
+        quote = await quotes.fresh_quote(session, account.exchange_code, leg.symbol)
+    except StaleQuote as exc:
+        _record(
+            session,
+            plan,
+            "order_request",
+            "rejected",
+            "stale_quote",
+            {"symbol": leg.symbol, "bar_ts": bar_ts.isoformat(), "message": exc.message},
+        )
+        return None
+
+    cid = client_order_id(plan.id, leg.symbol, bar_ts, signal)
+    if signal is Signal.ENTER_LONG:
+        quantity = quantize_down(approved_quote / quote.ask, instrument.qty_step)
+        side = OrderSide.BUY
+    else:
+        quantity = quantize_down(
+            await paper_service.free_base_balance(session, account, leg.symbol.split("/")[0]),
+            instrument.qty_step,
+        )
+        side = OrderSide.SELL
+    if quantity <= ZERO:
+        return None
+    request = OrderRequest(
+        client_order_id=cid,
+        side=side,
+        order_type=OrderType.MARKET,
+        quantity=quantity,
+    )
+    order = await paper_service.place_paper_order(
+        session,
+        account,
+        instrument,
+        request,
+        policy=policy if side is OrderSide.BUY else None,
+        horizon=leg.horizon,
+        stop_distance_pct=plan.stop_loss_pct,
+        cluster_of=cluster_of,
+    )
+    return order

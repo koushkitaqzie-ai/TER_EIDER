@@ -1,0 +1,155 @@
+name: cts
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - internal
+
+  api:
+    build: ./backend
+    command:
+      [
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000"
+      ]
+    environment:
+      CTS_ROLE: api
+      CTS_ENV: ${CTS_ENV:-development}
+      CTS_DATABASE_URL: ${CTS_DATABASE_URL}
+      CTS_SECRET_KEY: ${CTS_SECRET_KEY}
+      CTS_CORS_ORIGINS: ${CTS_CORS_ORIGINS}
+      CTS_SEED_EMAIL: ${CTS_SEED_EMAIL}
+      CTS_SEED_PASSWORD: ${CTS_SEED_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/live')"
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks:
+      - internal
+    restart: unless-stopped
+
+  feed:
+    build: ./backend
+    command:
+      [
+        "python",
+        "-m",
+        "app.workers.feed_worker"
+      ]
+    environment:
+      CTS_ROLE: feed
+      CTS_ENV: ${CTS_ENV:-development}
+      CTS_DATABASE_URL: ${CTS_DATABASE_URL}
+      CTS_SECRET_KEY: ${CTS_SECRET_KEY}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+      - egress
+    restart: unless-stopped
+
+  engine:
+    build: ./backend
+    command:
+      [
+        "python",
+        "-m",
+        "app.workers.engine_worker"
+      ]
+    environment:
+      CTS_ROLE: engine
+      CTS_ENV: ${CTS_ENV:-development}
+      CTS_DATABASE_URL: ${CTS_DATABASE_URL}
+      CTS_SECRET_KEY: ${CTS_SECRET_KEY}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+    restart: unless-stopped
+
+  alert_worker:
+    build: ./backend
+    command:
+      [
+        "python",
+        "-m",
+        "app.workers.alert_worker"
+      ]
+    environment:
+      CTS_ROLE: alert
+      CTS_ENV: ${CTS_ENV:-development}
+      CTS_LOG_LEVEL: ${CTS_LOG_LEVEL:-INFO}
+      CTS_DATABASE_URL: ${CTS_DATABASE_URL}
+      CTS_SECRET_KEY: ${CTS_SECRET_KEY}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      TELEGRAM_ADMIN_IDS: ${TELEGRAM_ADMIN_IDS}
+      TELEGRAM_POLL_TIMEOUT_SECONDS: ${TELEGRAM_POLL_TIMEOUT_SECONDS:-10}
+      TELEGRAM_MONITOR_INTERVAL_SECONDS: ${TELEGRAM_MONITOR_INTERVAL_SECONDS:-5}
+      TELEGRAM_LIVE_REFRESH_SECONDS: ${TELEGRAM_LIVE_REFRESH_SECONDS:-15}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+      - telegram_egress
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    environment:
+      VITE_API_BASE: ${VITE_API_BASE}
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5173:5173"
+    networks:
+      - internal
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+
+networks:
+  internal:
+    internal: true
+  egress:
+    driver: bridge
+  telegram_egress:
+    driver: bridge
