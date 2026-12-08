@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: cts-update-plan-params
@@ -50,3 +51,25 @@ jobs:
           name: plan-params-failure
           path: /tmp/plan_params_failure.txt
           if-no-files-found: ignore
+
+      - name: Report failure as issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PARAMS_JSON: ${{ inputs.params }}
+        run: |
+          {
+            echo "## Update plan params failed"
+            echo ""
+            echo "Input: \`$PARAMS_JSON\`"
+            echo ""
+            echo '```'
+            cat /tmp/plan_params_failure.txt 2>/dev/null || echo "no traceback file"
+            echo '```'
+          } > /tmp/plan_params_failure.md
+          NUM=$(gh issue list --state all --search "Plan params failure in:title" --json number -q '.[0].number' | head -1)
+          if [ -n "$NUM" ]; then
+            gh issue edit "$NUM" --body-file /tmp/plan_params_failure.md
+          else
+            gh issue create --title "Plan params failure" --body-file /tmp/plan_params_failure.md
+          fi
