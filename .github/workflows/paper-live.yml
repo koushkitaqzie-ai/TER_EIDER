@@ -64,7 +64,7 @@ jobs:
         env:
           CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
           CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
-        run: alembic upgrade head
+        run: python -m scripts.run_live_workers --migrate-only
 
       - name: Run bounded persistent PAPER window
         working-directory: backend
