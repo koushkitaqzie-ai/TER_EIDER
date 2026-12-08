@@ -1,0 +1,514 @@
+"""Monitor & Outbox engine for `alert_worker`.
+
+Responsibilities:
+1. Idempotent queueing (`sent_alerts` with unique `(chat_id, dedupe_key)`).
+2. Resilient delivery: network failures leave rows as `pending` and never crash
+   `alert_worker`; on recovery, queued alerts flush without duplication.
+3. Instant PAPER trade fill alerts (`fill:{fill_id}:{client_order_id}`).
+4. Critical system alerts (`dataset_quarantined`, `stale_quote`, `drawdown_halt`,
+   `daily_loss_halt`) with quick-action inline buttons.
+5. 5-minute watchlist horizon report (`scan5m:{slot_iso}`).
+6. Controlled auto-refresh of active Live Trades Windows respecting rate limits.
+"""
+
+import hashlib
+import logging
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.bot import keyboards, reporter
+from app.bot.config import redact_secrets
+from app.bot.formatting import esc, fmt_decimal, fmt_ts, reason_label
+from app.bot.telegram_client import TelegramClient, TelegramTransportError
+from app.core.constants import (
+    MAX_QUOTE_AGE_SECONDS,
+    DatasetStatus,
+    Environment,
+    PlanStatus,
+)
+from app.core.decimals import ZERO
+from app.models.bot import LiveWindowState, SentAlert
+from app.models.feed import LiveQuote
+from app.models.live import AccountEquityMark, PaperPlan, PaperPlanLeg
+from app.models.market import MarketDataset
+from app.models.simulation import DecisionRecord, SimulationAccount
+from app.services import equity as equity_service
+
+log = logging.getLogger("cts.alert.monitor")
+
+CRITICAL_REASONS = frozenset(
+    {
+        "dataset_quarantined",
+        "stale_quote",
+        "drawdown_halt",
+        "daily_loss_halt",
+    }
+)
+
+
+async def ensure_chat_state(session: AsyncSession, chat_id: int) -> LiveWindowState:
+    state = await session.get(LiveWindowState, chat_id)
+    if state is None:
+        state = LiveWindowState(
+            chat_id=chat_id,
+            live_window_active=False,
+            instant_trade_alerts=True,
+            report_5m_mode="always",
+            export_format="csv",
+            pending_payload={},
+            last_update_id=0,
+        )
+        session.add(state)
+        await session.flush()
+    return state
+
+
+async def enqueue_alert(
+    session: AsyncSession,
+    *,
+    chat_id: int,
+    dedupe_key: str,
+    category: str,
+    text_body: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> SentAlert | None:
+    """Insert into `sent_alerts` only if `(chat_id, dedupe_key)` has never existed.
+
+    Returns the newly created `SentAlert` row, or `None` if already recorded.
+    """
+    stmt = (
+        pg_insert(SentAlert)
+        .values(
+            chat_id=chat_id,
+            dedupe_key=dedupe_key,
+            category=category,
+            status="pending",
+            text_body=text_body,
+            reply_markup=reply_markup,
+            attempts=0,
+        )
+        .on_conflict_do_nothing(index_elements=[SentAlert.chat_id, SentAlert.dedupe_key])
+        .returning(SentAlert.id)
+    )
+    inserted_id = (await session.execute(stmt)).scalar_one_or_none()
+    if inserted_id is None:
+        return None
+    return await session.get(SentAlert, inserted_id)
+
+
+async def collect_fill_alerts(
+    session: AsyncSession,
+    admin_ids: frozenset[int],
+) -> int:
+    trades = await reporter.fetch_trades(session, limit=50)
+    if not trades:
+        return 0
+
+    accounts = {
+        a.name: a
+        for a in (
+            await session.execute(
+                select(SimulationAccount).where(SimulationAccount.environment == Environment.PAPER.value)
+            )
+        )
+        .scalars()
+        .all()
+    }
+
+    queued = 0
+    # Oldest first so chat order matches chronological execution
+    for trade in reversed(trades):
+        acc = accounts.get(trade.account_name)
+        cash_rem = ZERO
+        eq_now = ZERO
+        quote_asset = "USDT"
+        if acc is not None:
+            quote_asset = acc.quote_asset
+            view = await equity_service.account_equity_view(session, acc)
+            eq_now = Decimal(view["equity"])
+            for w in view["wallets"]:
+                if w["asset"] == acc.quote_asset:
+                    cash_rem = Decimal(w["available"])
+
+        body = reporter.render_fill_alert(
+            trade,
+            cash_remaining=cash_rem,
+            equity_now=eq_now,
+            quote_asset=quote_asset,
+        )
+        dedupe = f"fill:{trade.fill_id}:{trade.client_order_id}"
+        markup = keyboards.kb(
+            [
+                [
+                    ("🖥 پنجره زنده", "lv:open"),
+                    ("💰 عملکرد کل", "pf:summary"),
+                ]
+            ]
+        )
+
+        for chat_id in sorted(admin_ids):
+            state = await ensure_chat_state(session, chat_id)
+            if not state.instant_trade_alerts:
+                continue
+            row = await enqueue_alert(
+                session,
+                chat_id=chat_id,
+                dedupe_key=dedupe,
+                category="fill",
+                text_body=body,
+                reply_markup=markup,
+            )
+            if row is not None:
+                queued += 1
+    return queued
+
+
+async def collect_critical_alerts(
+    session: AsyncSession,
+    admin_ids: frozenset[int],
+    *,
+    now: datetime | None = None,
+) -> int:
+    now = now or datetime.now(UTC)
+    queued = 0
+
+    # 1. Quarantined datasets
+    quarantined = list(
+        (
+            await session.execute(
+                select(MarketDataset).where(MarketDataset.status == DatasetStatus.QUARANTINED.value)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for ds in quarantined:
+        linked_plan_id = (
+            await session.execute(
+                select(PaperPlanLeg.plan_id).where(PaperPlanLeg.dataset_id == ds.id).limit(1)
+            )
+        ).scalar_one_or_none()
+        dedupe = f"crit:quarantined:{ds.id}:{ds.content_revision}"
+        text_body = (
+            "🚨 <b>هشدار بحرانی سیستم: قرنطینه دیتاست</b>\n\n"
+            f"دیتاست: <b>{esc(ds.name)}</b> (<code>{esc(ds.symbol)}</code> - {esc(ds.timeframe)})\n"
+            f"وضعیت: {reason_label('dataset_quarantined')}\n"
+            f"زمان تشخیص: <code>{fmt_ts(now)}</code>"
+        )
+        for chat_id in sorted(admin_ids):
+            alert = await enqueue_alert(
+                session,
+                chat_id=chat_id,
+                dedupe_key=dedupe,
+                category="critical",
+                text_body=text_body,
+            )
+            if alert is not None:
+                alert.reply_markup = keyboards.alert_quick_actions_kb(
+                    str(alert.id),
+                    str(linked_plan_id) if linked_plan_id else None,
+                )
+                queued += 1
+
+    # 2. Critical DecisionRecord rejections (drawdown_halt, daily_loss_halt, stale_quote, dataset_quarantined)
+    crit_records = list(
+        (
+            await session.execute(
+                select(DecisionRecord)
+                .where(
+                    DecisionRecord.environment == Environment.PAPER.value,
+                    DecisionRecord.reason.in_(sorted(CRITICAL_REASONS)),
+                )
+                .order_by(DecisionRecord.created_at.desc())
+                .limit(25)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for rec in crit_records:
+        plan_row = (
+            await session.execute(
+                select(PaperPlan)
+                .where(PaperPlan.account_id == rec.account_id)
+                .order_by(PaperPlan.updated_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        sym = rec.payload.get("symbol", "—")
+        dedupe = f"crit:decision:{rec.id}"
+        text_body = (
+            "🚨 <b>هشدار بحرانی سیستم معاملاتی (PAPER)</b>\n\n"
+            f"علت: <b>{reason_label(rec.reason)}</b>\n"
+            f"نماد مرتبط: <code>{esc(sym)}</code>\n"
+            f"پلن مرتبط: <b>{esc(plan_row.name) if plan_row else '—'}</b>\n"
+            f"زمان ثبت: <code>{fmt_ts(rec.created_at)}</code>"
+        )
+        for chat_id in sorted(admin_ids):
+            alert = await enqueue_alert(
+                session,
+                chat_id=chat_id,
+                dedupe_key=dedupe,
+                category="critical",
+                text_body=text_body,
+            )
+            if alert is not None:
+                alert.reply_markup = keyboards.alert_quick_actions_kb(
+                    str(alert.id),
+                    str(plan_row.id) if plan_row else None,
+                )
+                queued += 1
+
+    # 3. Running plan with stale live quote
+    running_legs = (
+        await session.execute(
+            select(PaperPlan, PaperPlanLeg, SimulationAccount)
+            .join(PaperPlanLeg, PaperPlanLeg.plan_id == PaperPlan.id)
+            .join(SimulationAccount, SimulationAccount.id == PaperPlan.account_id)
+            .where(PaperPlan.status == PlanStatus.RUNNING.value)
+        )
+    ).all()
+    slot_15m = now.replace(minute=(now.minute // 15) * 15, second=0, microsecond=0)
+    for plan, leg, acc in running_legs:
+        quote = await session.get(LiveQuote, (acc.exchange_code, leg.symbol))
+        if quote is None:
+            continue
+        age = int((now - quote.as_of).total_seconds())
+        if age > MAX_QUOTE_AGE_SECONDS * 3:
+            dedupe = f"crit:stale_quote:{plan.id}:{leg.symbol}:{slot_15m.isoformat()}"
+            text_body = (
+                "🚨 <b>هشدار بحرانی: توقف/کهنگی فید قیمت</b>\n\n"
+                f"نماد: <b>{esc(leg.symbol)}</b> ({esc(acc.exchange_code)})\n"
+                f"پلن فعال: <b>{esc(plan.name)}</b>\n"
+                f"تأخیر قیمت: <code>{age}</code> ثانیه\n"
+                f"آخرین قیمت ثبت‌شده: <code>{fmt_ts(quote.as_of)}</code>"
+            )
+            for chat_id in sorted(admin_ids):
+                alert = await enqueue_alert(
+                    session,
+                    chat_id=chat_id,
+                    dedupe_key=dedupe,
+                    category="critical",
+                    text_body=text_body,
+                )
+                if alert is not None:
+                    alert.reply_markup = keyboards.alert_quick_actions_kb(
+                        str(alert.id),
+                        str(plan.id),
+                    )
+                    queued += 1
+
+    return queued
+
+
+async def collect_daily_equity_marks(
+    session: AsyncSession,
+    admin_ids: frozenset[int],
+) -> int:
+    marks = (
+        await session.execute(
+            select(AccountEquityMark, SimulationAccount)
+            .join(SimulationAccount, SimulationAccount.id == AccountEquityMark.account_id)
+            .where(SimulationAccount.environment == Environment.PAPER.value)
+            .order_by(AccountEquityMark.day.desc())
+            .limit(10)
+        )
+    ).all()
+    queued = 0
+    for mark, acc in marks:
+        dedupe = f"equity_mark:{acc.id}:{mark.day.isoformat()}"
+        diff = mark.last_equity - mark.open_equity
+        q = esc(acc.quote_asset)
+        body = (
+            f"📅 <b>ثبت وضعیت روزانه سرمایه ({esc(acc.name)})</b>\n"
+            f"تاریخ: <code>{mark.day.isoformat()}</code>\n"
+            f"سرمایه شروع روز: <code>{fmt_decimal(mark.open_equity)}</code> {q}\n"
+            f"سقف روزانه: <code>{fmt_decimal(mark.high_equity)}</code> {q}\n"
+            f"سرمایه فعلی: <code>{fmt_decimal(mark.last_equity)}</code> {q}\n"
+            f"تغییر روزانه: <code>{fmt_decimal(diff, signed=True)}</code> {q}"
+        )
+        for chat_id in sorted(admin_ids):
+            row = await enqueue_alert(
+                session,
+                chat_id=chat_id,
+                dedupe_key=dedupe,
+                category="daily_equity",
+                text_body=body,
+            )
+            if row is not None:
+                queued += 1
+    return queued
+
+
+def current_5m_slot(now: datetime) -> datetime:
+    epoch = int(now.timestamp())
+    return datetime.fromtimestamp(epoch - (epoch % 300), tz=UTC)
+
+
+async def collect_5m_watchlist_report(
+    session: AsyncSession,
+    admin_ids: frozenset[int],
+    *,
+    now: datetime | None = None,
+) -> int:
+    now = now or datetime.now(UTC)
+    slot = current_5m_slot(now)
+    queued = 0
+
+    due_chats: list[LiveWindowState] = []
+    for chat_id in sorted(admin_ids):
+        state = await ensure_chat_state(session, chat_id)
+        if state.last_5m_slot is None:
+            # Clean initial boot: anchor `last_5m_slot` to current slot so the bot
+            # starts cleanly and sends on the next 5-minute boundary (Rule 10).
+            state.last_5m_slot = slot
+            continue
+        if state.last_5m_slot < slot:
+            due_chats.append(state)
+
+    if not due_chats:
+        return 0
+
+    rows, has_signal = await reporter.scan_watchlist(session, now=now)
+    full_text = reporter.render_5m_scan_report(rows, has_signal, compact_when_idle=True, now=now)
+    markup = keyboards.kb(
+        [
+            [("👁 مشاهده دیده‌بان", "wl:list"), ("⚡ بررسی مجدد", "wl:scan")],
+        ]
+    )
+
+    for state in due_chats:
+        state.last_5m_slot = slot
+        if state.report_5m_mode == "signals_only" and not has_signal:
+            continue
+        dedupe = f"scan5m:{slot.isoformat()}"
+        row = await enqueue_alert(
+            session,
+            chat_id=state.chat_id,
+            dedupe_key=dedupe,
+            category="watchlist_5m",
+            text_body=full_text,
+            reply_markup=markup,
+        )
+        if row is not None:
+            queued += 1
+
+    return queued
+
+
+async def flush_outbox(
+    session: AsyncSession,
+    tg: TelegramClient,
+    *,
+    bot_token: str = "",
+    batch_limit: int = 25,
+) -> int:
+    pending = list(
+        (
+            await session.execute(
+                select(SentAlert)
+                .where(SentAlert.status == "pending")
+                .order_by(SentAlert.created_at.asc())
+                .limit(batch_limit)
+                .with_for_update(skip_locked=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    sent_count = 0
+    for alert in pending:
+        try:
+            res = await tg.send_message(
+                alert.chat_id,
+                alert.text_body,
+                reply_markup=alert.reply_markup,
+            )
+            alert.status = "sent"
+            alert.telegram_message_id = res.message_id
+            alert.sent_at = datetime.now(UTC)
+            alert.last_error = None
+            sent_count += 1
+        except TelegramTransportError as exc:
+            safe_err = redact_secrets(exc.message, (bot_token,) if bot_token else ())[:500]
+            alert.attempts += 1
+            alert.last_error = safe_err
+            log.warning(
+                "alert delivery deferred id=%s chat=%s attempts=%d err=%s",
+                alert.id,
+                alert.chat_id,
+                alert.attempts,
+                safe_err,
+            )
+            state = await session.get(LiveWindowState, alert.chat_id)
+            if state is not None:
+                state.last_error_summary = safe_err
+                state.last_error_at = datetime.now(UTC)
+            # Stop flushing further messages in this cycle if network is down
+            break
+    return sent_count
+
+
+async def refresh_active_live_windows(
+    session: AsyncSession,
+    tg: TelegramClient,
+    *,
+    min_interval_seconds: int = 15,
+    bot_token: str = "",
+    now: datetime | None = None,
+) -> int:
+    now = now or datetime.now(UTC)
+    states = list(
+        (
+            await session.execute(
+                select(LiveWindowState).where(
+                    LiveWindowState.live_window_active.is_(True),
+                    LiveWindowState.live_message_id.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not states:
+        return 0
+
+    rendered = await reporter.render_live_window(session, now=now)
+    # Hash content excluding timestamp line so we avoid redundant edits when nothing changed
+    stable_lines = [line for line in rendered.splitlines() if not line.startswith("🕒 آخرین بروزرسانی:")]
+    digest = hashlib.sha256("\n".join(stable_lines).encode("utf-8")).hexdigest()
+
+    updated = 0
+    for state in states:
+        if state.live_message_id is None:
+            continue
+        if (
+            state.last_refreshed_at is not None
+            and (now - state.last_refreshed_at).total_seconds() < min_interval_seconds
+        ):
+            continue
+        if state.last_rendered_hash == digest:
+            state.last_refreshed_at = now
+            continue
+
+        try:
+            await tg.edit_message_text(
+                state.chat_id,
+                state.live_message_id,
+                rendered,
+                reply_markup=keyboards.live_window_inline_kb(),
+            )
+            state.last_rendered_hash = digest
+            state.last_refreshed_at = now
+            updated += 1
+        except TelegramTransportError as exc:
+            safe_err = redact_secrets(exc.message, (bot_token,) if bot_token else ())[:500]
+            log.warning("live window edit failed chat=%s err=%s", state.chat_id, safe_err)
+            state.last_error_summary = safe_err
+            state.last_error_at = now
+    return updated
