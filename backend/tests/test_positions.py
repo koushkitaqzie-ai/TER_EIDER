@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from app.services.positions import average_entries, stop_hit
+from app.services.positions import average_entries, cooldown_active, stop_hit
 
 D = Decimal
 
@@ -48,3 +48,19 @@ def test_stop_hit_boundaries() -> None:
 def test_stop_hit_disabled_by_zero_pct_or_flat_entry() -> None:
     assert stop_hit(D("1"), D("100"), D("0")) is False
     assert stop_hit(D("1"), D("0"), D("3")) is False
+
+
+def test_cooldown_active_boundaries() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    bar = datetime(2026, 1, 1, 6, tzinfo=UTC)
+    stop_bar = datetime(2026, 1, 1, 0, tzinfo=UTC)  # 6 bars before `bar`
+    # no stop recorded / disabled cooldown -> never active
+    assert cooldown_active(None, bar, 6, 3600) is False
+    assert cooldown_active(stop_bar, bar, 0, 3600) is False
+    # inside the window (5 bars after the stop) -> active
+    assert cooldown_active(stop_bar, bar - timedelta(hours=1), 6, 3600) is True
+    # exactly at the boundary -> allowed again
+    assert cooldown_active(stop_bar, bar, 6, 3600) is False
+    # well past -> allowed
+    assert cooldown_active(stop_bar, bar + timedelta(hours=3), 6, 3600) is False

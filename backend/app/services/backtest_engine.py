@@ -70,6 +70,10 @@ class BacktestConfig:
     # Hard stop: force an exit on the first bar whose close lands at or
     # below entry_price * (1 - stop_loss_pct/100). None disables it.
     stop_loss_pct: Decimal | None = None
+    # Bars to block re-entries after a hard stop fires (0 = re-enter on
+    # the next signal). Counters the stop-then-immediately-re-enter churn
+    # that a persistent signal condition would otherwise cause.
+    stop_cooldown_bars: int = 0
 
 
 @dataclass(frozen=True)
@@ -171,6 +175,7 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
     entry_fee = ZERO
     entry_index = 0
     entered_at: datetime | None = None
+    no_entry_before = 0  # bar index gate set by a hard-stop cooldown
     trades: list[Trade] = []
     peak = cash
     max_drawdown = ZERO
@@ -204,8 +209,9 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
             )
             trades.append(stop_trade)
             quantity = ZERO
+            no_entry_before = window.index + config.stop_cooldown_bars
 
-        elif signal is Signal.ENTER_LONG and quantity == ZERO:
+        elif signal is Signal.ENTER_LONG and quantity == ZERO and window.index >= no_entry_before:
             price = _buy_price(bar.close, config.slippage_bps)
             budget = cash * config.allocation_pct / HUNDRED
             fee_rate = config.fee_bps / BPS

@@ -44,6 +44,11 @@ from app.services.strategies import Signal
 
 ZERO = Decimal("0")
 
+# Re-entry gate after a hard stop: block ENTER signals for this many bars
+# so a persistently-triggering signal cannot churn stop -> re-enter ->
+# stop (measured from the stop bar recorded in the DecisionRecord).
+STOP_REENTRY_COOLDOWN_BARS = 6
+
 
 def client_order_id(plan_id: uuid.UUID, symbol: str, bar_ts: datetime, signal: Signal) -> str:
     raw = f"{plan_id}|{symbol}|{bar_ts.isoformat()}|{signal.value}".encode()
@@ -134,6 +139,21 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
     # Average entry price per open long (derived from fills) — used by the
     # plan's hard stop-loss below. Skipped entirely while flat.
     avg_entries = await positions.open_avg_entries(session, account.id) if held else {}
+    # Latest hard-stop bar per symbol, for the re-entry cooldown below.
+    recent_stops: dict[str, datetime] = {}
+    stop_records = (
+        await session.execute(
+            select(DecisionRecord)
+            .where(DecisionRecord.account_id == account.id, DecisionRecord.kind == "stop_loss")
+            .order_by(DecisionRecord.created_at.desc())
+            .limit(50)
+        )
+    ).scalars()
+    for record in stop_records:
+        symbol = record.payload.get("symbol")
+        bar_ts_raw = record.payload.get("bar_ts")
+        if symbol and bar_ts_raw and symbol not in recent_stops:
+            recent_stops[symbol] = datetime.fromisoformat(bar_ts_raw)
     counts = {
         "legs": len(legs),
         "skipped": 0,
@@ -234,6 +254,25 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
             exits.append(leg)
             continue
         if signal is not Signal.ENTER_LONG or in_position:
+            continue
+        if positions.cooldown_active(
+            recent_stops.get(leg.symbol),
+            bar_ts,
+            STOP_REENTRY_COOLDOWN_BARS,
+            TIMEFRAME_SECONDS[plan.timeframe],
+        ):
+            _record(
+                session,
+                plan,
+                "entry",
+                "blocked",
+                "stop_cooldown",
+                {
+                    "symbol": leg.symbol,
+                    "bar_ts": bar_ts.isoformat(),
+                    "cooldown_bars": STOP_REENTRY_COOLDOWN_BARS,
+                },
+            )
             continue
 
         calibration = await portfolio_service.latest_calibration(

@@ -49,15 +49,18 @@ VARIANTS = (
     "stop_3pct",
     "stop_5pct",
     "strict_stop3pct",
+    "stop_3pct_cd6",
+    "stop_3pct_cd12",
 )
 
 
-def variant_setup(variant: str) -> tuple[dict[str, tuple[str, dict]], Decimal | None]:
-    """Return (horizon -> (code, params), stop_loss_pct) for a variant."""
+def variant_setup(variant: str) -> tuple[dict[str, tuple[str, dict]], Decimal | None, int]:
+    """Return (horizon -> (code, params), stop_loss_pct, stop_cooldown_bars)."""
     probes: dict[str, tuple[str, dict]] = {
         horizon: (code, dict(params)) for horizon, (code, params) in HORIZON_PROBES.items()
     }
     stop: Decimal | None = None
+    cooldown = 0
     if variant == "legacy":
         pass
     elif variant == "stop_2pct":
@@ -70,9 +73,13 @@ def variant_setup(variant: str) -> tuple[dict[str, tuple[str, dict]], Decimal | 
         stop = Decimal("3")
         code, params = probes["ultra_short"]
         probes["ultra_short"] = (code, {**params, "enter_z": "-2.0"})
+    elif variant == "stop_3pct_cd6":
+        stop, cooldown = Decimal("3"), 6
+    elif variant == "stop_3pct_cd12":
+        stop, cooldown = Decimal("3"), 12
     else:  # pragma: no cover - variant list is a module constant
         raise ValueError(f"unknown variant: {variant}")
-    return probes, stop
+    return probes, stop, cooldown
 
 
 def _fmt(value: Decimal, places: int = 2) -> str:
@@ -152,12 +159,13 @@ async def _run(out_path: Path) -> int:
             )
 
             for variant in VARIANTS:
-                probes, stop_pct = variant_setup(variant)
+                probes, stop_pct, cooldown_bars = variant_setup(variant)
                 config = BacktestConfig(
                     initial_cash=INITIAL_CASH,
                     fee_bps=Decimal(fee_bps),
                     slippage_bps=Decimal(slippage_bps),
                     stop_loss_pct=stop_pct,
+                    stop_cooldown_bars=cooldown_bars,
                 )
                 for horizon, (code, params) in probes.items():
                     strategy = strategies.build(code, "1.0.0", params)
