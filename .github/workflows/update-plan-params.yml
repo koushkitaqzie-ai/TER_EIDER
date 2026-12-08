@@ -1,0 +1,44 @@
+name: Update plan params
+
+on:
+  workflow_dispatch:
+    inputs:
+      params:
+        description: 'JSON per-horizon patches, e.g. {"ultra_short": {"enter_z": "-2.5"}, "short": {"enter_z": "-3.0"}}'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cts-update-plan-params
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Merge params into paper plan legs
+    environment: paper-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend runtime
+        run: pip install -r backend/requirements.txt
+
+      - name: Merge params into plan legs
+        env:
+          CTS_ENV: production
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+          PARAMS_JSON: ${{ inputs.params }}
+        run: |
+          cd backend
+          python -m scripts.update_plan_params
