@@ -78,4 +78,4 @@ jobs:
           TELEGRAM_POLL_TIMEOUT_SECONDS: "10"
           TELEGRAM_MONITOR_INTERVAL_SECONDS: "5"
           TELEGRAM_LIVE_REFRESH_SECONDS: "15"
-        run: python -m scripts.run_live_workers --seconds 1200
+        run: python -m scripts.run_live_workers --seconds 1260
