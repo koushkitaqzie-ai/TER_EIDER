@@ -8,7 +8,9 @@ from app.core.constants import PlanStatus
 from app.models.bot import WatchlistItem
 from app.models.feed import ExchangeInstrument
 from app.models.live import PaperPlan, PaperPlanLeg
+from app.models.market import MarketDataset
 from app.models.portfolio import PortfolioPolicy
+from app.models.simulation import SimulationAccount
 from app.services import strategies
 from scripts import provision_paper_plan
 from tests import factories
@@ -112,3 +114,25 @@ def test_plan_specs_build_and_anchor_to_reporter_probes() -> None:
     ultra, short = provision_paper_plan.PLAN_SPECS[0], provision_paper_plan.PLAN_SPECS[1]
     assert ultra["params"]["enter_z"] == "-2.5"
     assert short["params"]["enter_z"] == "-3.0"
+
+
+async def test_provision_relabels_never_traded_account_to_dataset_exchange(db) -> None:
+    """The feed switched to kraken (#8); a pre-switch binance account with
+    zero orders must be relabeled so kraken datasets can be used."""
+    await _seed(db)
+    # flip the seeded dataset/instrument/watchlist to kraken (account stays binance)
+    dataset = (await db.execute(select(MarketDataset))).scalars().one()
+    dataset.exchange_code = "kraken"
+    exchange_instrument = (await db.execute(select(ExchangeInstrument))).scalars().one()
+    exchange_instrument.exchange_code = "kraken"
+    watch = (await db.execute(select(WatchlistItem))).scalars().one()
+    watch.exchange_code = "kraken"
+    await db.commit()
+
+    lines = await provision_paper_plan.provision(db)
+
+    assert any("relabeled" in line for line in lines)
+    account = (await db.execute(select(SimulationAccount))).scalars().one()
+    assert account.exchange_code == "kraken"
+    plans = list((await db.execute(select(PaperPlan))).scalars())
+    assert len(plans) == 4

@@ -29,7 +29,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.bot.reporter import HORIZON_PROBES
@@ -40,7 +40,7 @@ from app.models.feed import ExchangeInstrument
 from app.models.live import PaperPlan, PaperPlanLeg
 from app.models.market import MarketDataset
 from app.models.portfolio import PortfolioPolicy
-from app.models.simulation import SimulationAccount
+from app.models.simulation import Order, SimulationAccount
 from app.services import paper_service
 
 PLAN_TIMEFRAME = "1h"
@@ -129,8 +129,8 @@ async def provision(session) -> list[str]:
     if not symbols:
         raise RuntimeError("watchlist is empty")
 
-    # --- datasets + account instruments, one per symbol -------------------
-    setups: dict[str, tuple[Any, Any]] = {}
+    # --- pick the latest dataset per symbol, then align the account --------
+    chosen: dict[str, MarketDataset] = {}
     skipped: list[str] = []
     for symbol in symbols:
         dataset = (
@@ -144,11 +144,42 @@ async def provision(session) -> list[str]:
         if dataset is None:
             skipped.append(f"{symbol}: no dataset")
             continue
-        if dataset.exchange_code != account.exchange_code:
-            skipped.append(
-                f"{symbol}: dataset exchange {dataset.exchange_code} != "
-                f"account exchange {account.exchange_code}"
+        chosen[symbol] = dataset
+    if not chosen:
+        raise RuntimeError("no datasets found for the watchlist")
+
+    # The feed switched to kraken (#8); the paper account may predate it.
+    # Relabel a never-traded account to the dataset exchange instead of
+    # refusing every symbol — with orders on record, fail loudly instead.
+    counts: dict[str, int] = {}
+    for dataset in chosen.values():
+        counts[dataset.exchange_code] = counts.get(dataset.exchange_code, 0) + 1
+    target_exchange = max(counts, key=lambda code: counts[code])
+    if account.exchange_code != target_exchange:
+        order_count = (
+            await session.execute(
+                select(func.count()).select_from(Order).where(Order.account_id == account.id)
             )
+        ).scalar_one()
+        if order_count:
+            raise RuntimeError(
+                f"account exchange {account.exchange_code!r} != dataset exchange "
+                f"{target_exchange!r} and the account already has {order_count} "
+                "order(s); refusing to relabel a traded account"
+            )
+        previous_exchange = account.exchange_code
+        account.exchange_code = target_exchange
+        await session.flush()
+        lines.append(
+            f"- Account exchange relabeled `{previous_exchange}` -> `{target_exchange}` "
+            f"(0 orders; feed stores {target_exchange} data only)"
+        )
+
+    # --- account instruments, one per usable symbol ------------------------
+    setups: dict[str, tuple[Any, Any]] = {}
+    for symbol, dataset in chosen.items():
+        if dataset.exchange_code != target_exchange:
+            skipped.append(f"{symbol}: dataset exchange {dataset.exchange_code} != {target_exchange}")
             continue
         if dataset.instrument_id is None:
             skipped.append(f"{symbol}: dataset has no exchange instrument link")
