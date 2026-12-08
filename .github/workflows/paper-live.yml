@@ -11,10 +11,13 @@ on:
           - "NO"
           - "YES"
   schedule:
-    # Three bounded windows per day (08:00 / 14:00 / 20:00 UTC) — sized so the
-    # whole month's run still fits inside the monthly GitHub Actions minute
-    # budget on the free plan. See docs/PAPER_LIVE_RUNBOOK_FA.md.
-    - cron: "0 7,13,19 * * *"
+    # 24/7 chaining: every 6 hours a ~355-minute window starts; the
+    # concurrency group queues the next run behind the previous one, so
+    # windows run back-to-back with only a couple of minutes of gap.
+    # Schedule fires ONLY while the repository is public (unlimited
+    # Actions minutes) — the private-repo fallback is the manual dispatch.
+    # See docs/PAPER_LIVE_RUNBOOK_FA.md.
+    - cron: "0 */6 * * *"
 
 permissions:
   contents: read
@@ -26,11 +29,11 @@ concurrency:
 jobs:
   paper-live:
     if: >-
-      (github.event_name == 'schedule' && vars.CTS_PAPER_LIVE_ENABLED == 'true') ||
+      (github.event_name == 'schedule' && vars.CTS_PAPER_LIVE_ENABLED == 'true' && !github.event.repository.private) ||
       (github.event_name == 'workflow_dispatch' && inputs.confirm_paper_only == 'YES')
     name: Public exchange data + PAPER + Telegram
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 360
     environment: paper-live
     env:
       CTS_ENV: production
@@ -78,4 +81,4 @@ jobs:
           TELEGRAM_POLL_TIMEOUT_SECONDS: "10"
           TELEGRAM_MONITOR_INTERVAL_SECONDS: "5"
           TELEGRAM_LIVE_REFRESH_SECONDS: "15"
-        run: python -m scripts.run_live_workers --seconds 1260
+        run: python -m scripts.run_live_workers --seconds 21300
