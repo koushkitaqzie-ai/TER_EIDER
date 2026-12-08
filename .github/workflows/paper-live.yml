@@ -11,8 +11,10 @@ on:
           - "NO"
           - "YES"
   schedule:
-    # GitHub schedules are best-effort (not a hard real-time 5-minute SLA).
-    - cron: "*/5 * * * *"
+    # Three bounded windows per day (08:00 / 14:00 / 20:00 UTC) — sized so the
+    # whole month's run still fits inside the monthly GitHub Actions minute
+    # budget on the free plan. See docs/PAPER_LIVE_RUNBOOK_FA.md.
+    - cron: "0 7,13,19 * * *"
 
 permissions:
   contents: read
@@ -28,7 +30,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.confirm_paper_only == 'YES')
     name: Public exchange data + PAPER + Telegram
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 45
     environment: paper-live
     env:
       CTS_ENV: production
@@ -76,4 +78,4 @@ jobs:
           TELEGRAM_POLL_TIMEOUT_SECONDS: "10"
           TELEGRAM_MONITOR_INTERVAL_SECONDS: "5"
           TELEGRAM_LIVE_REFRESH_SECONDS: "15"
-        run: python -m scripts.run_live_workers --seconds 20400
+        run: python -m scripts.run_live_workers --seconds 1200
