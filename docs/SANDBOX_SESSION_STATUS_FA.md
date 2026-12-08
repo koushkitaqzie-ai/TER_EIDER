@@ -62,3 +62,29 @@
   با اجازه `600`) نگهداری می‌شوند.
 * هیچ کلید صرافی در هیچ سرویسی تعریف نشده است؛ `LIVE_TRADING_SUPPORTED` همچنان
   `False` است.
+
+## ۷. تغییرات این نشست (سرمایه ۵۰ دلاری، تاریخچه کندل، فهرست ارزها)
+
+| مورد | قبل | بعد |
+|---|---|---|
+| سرمایه حساب PAPER | ۱۰٬۰۰۰ USDT (ساخت دستی) | **۵۰ USDT** پایه (`DEFAULT_PAPER_INITIAL_BALANCE`) |
+| `make seed` | فقط مالک | + `make seed-paper` (۵۰ دلار، idempotent) |
+| تاریخچه کندل | فقط TAIL یک‌دقیقه‌ای → همیشه `insufficient_history` | `make seed-history` + دکمهٔ «📥 تکمیل تاریخچه کندل‌ها» + `POST /api/feed/warmup` |
+| فهرست ارزهای مبنا | ۲۰ | **۱۰۵** جفت‌ارز USDT (`BASE_COINS`، نام‌های فارسی/انگلیسی و alias) |
+
+### کد اسپیس گیت‌هاب
+
+ساخت Codespace از این محیط ممکن نشد؛ API گیت‌هاب با توکن موجود پاسخ `403`
+(`Resource not accessible by integration`) می‌دهد و `gh codespace create`
+پیام `you cannot create codespaces with that repository` را برمی‌گرداند.
+برای اجرای واقعی ربات روی Codespace:
+
+1. یک Codespace روی شاخه `arena/c81cc680-ter-eider` بسازید (۴ هسته / ۸GB کافی است).
+2. `cp .env.example .env` و مقادیر `CTS_SECRET_KEY`، `POSTGRES_*`،
+   `TELEGRAM_BOT_TOKEN` و `TELEGRAM_ADMIN_IDS` را پر کنید.
+3. `make up && make migrate && make seed && make seed-paper && make seed-history`
+4. خروجی لاگ: `make logs` (سرویس `alert_worker` باید
+   `CTS alert_worker started ... live_trading_supported=False` را نشان دهد).
+
+پس از چند دقیقه که `feed` تاریخچه را گرفت، گزارش `/watchlist` به‌جای
+`insufficient_history` سیگنال هر افق را نشان می‌دهد.

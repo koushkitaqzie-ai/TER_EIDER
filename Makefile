@@ -1,5 +1,5 @@
 .PHONY: \
-	up down logs migrate revision seed \
+	up down logs migrate revision seed seed-paper seed-history \
 	test lint typecheck frontend-build \
 	egress-check shell
 
@@ -30,6 +30,14 @@ seed:
 	$(COMPOSE) run --rm \
 		-e CTS_ROLE=api \
 		api python -m app.cli seed-owner
+seed-paper:
+	$(COMPOSE) run --rm \
+		-e CTS_ROLE=api \
+		api python -m app.cli seed-paper
+seed-history:
+	$(COMPOSE) run --rm \
+		-e CTS_ROLE=api \
+		api python -m app.cli seed-history
 
 test:
 	cd backend && \

@@ -1,6 +1,6 @@
 import hashlib
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter
 from sqlalchemy import select
@@ -11,6 +11,7 @@ from app.api.deps import (
     ProtectedUser,
 )
 from app.core.constants import (
+    TIMEFRAME_SECONDS,
     IngestKind,
     IngestStatus,
 )
@@ -31,6 +32,7 @@ from app.schemas.base import (
     IngestJobView,
     InstrumentSyncRequest,
     Message,
+    WarmupRequest,
 )
 
 router = APIRouter(prefix="/feed", tags=["feed"])
@@ -113,6 +115,100 @@ async def create_dataset(
     await session.commit()
     await session.refresh(row)
     return DatasetView.model_validate(row)
+
+
+@router.post(
+    "/warmup",
+    response_model=list[IngestJobView],
+    status_code=201,
+)
+async def warmup_datasets(
+    body: WarmupRequest,
+    session: DatabaseSession,
+    user: ProtectedUser,
+) -> list[IngestJobView]:
+    """Queue one deep BACKFILL (+ a TAIL that keeps it current) per dataset.
+
+    Reports of the form `insufficient_history` mean the stored candle count is
+    below a strategy's warmup. A single TAIL job only pulls the newest bars, so
+    this endpoint rewinds each dataset to `history_bars` bars behind its newest
+    candle and lets the feed worker page through them in >=1000-bar batches.
+    """
+    if not body.dataset_ids:
+        raise ConflictError(code="empty_dataset_list", message="dataset_ids must not be empty")
+    datasets = list(
+        (
+            await session.execute(
+                select(MarketDataset).where(
+                    MarketDataset.user_id == user.id,
+                    MarketDataset.id.in_(body.dataset_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    found = {row.id for row in datasets}
+    missing = [str(item) for item in body.dataset_ids if item not in found]
+    if missing:
+        raise NotFoundError(f"datasets: {', '.join(missing)}")
+
+    rows: list[IngestJob] = []
+    now = datetime.now(UTC)
+    for dataset in datasets:
+        if dataset.instrument_id is None:
+            raise ConflictError(
+                code="dataset_has_no_instrument",
+                message=f"dataset {dataset.name} is not linked to an instrument",
+            )
+        step = TIMEFRAME_SECONDS[dataset.timeframe]
+        anchor = body.range_end or dataset.last_ts or now
+        start = anchor - timedelta(seconds=step * body.history_bars)
+        backfill = IngestJob(
+            user_id=user.id,
+            kind=IngestKind.BACKFILL.value,
+            exchange_code=dataset.exchange_code,
+            instrument_id=dataset.instrument_id,
+            dataset_id=dataset.id,
+            status=IngestStatus.PENDING.value,
+            priority=body.priority,
+            range_start=start,
+            range_end=anchor,
+            cursor_ts=start,
+            max_batches_per_run=body.max_batches_per_run,
+            not_before=now,
+        )
+        tail = IngestJob(
+            user_id=user.id,
+            kind=IngestKind.TAIL.value,
+            exchange_code=dataset.exchange_code,
+            instrument_id=dataset.instrument_id,
+            dataset_id=dataset.id,
+            status=IngestStatus.PENDING.value,
+            priority=min(body.priority + 1, 1000),
+            max_batches_per_run=body.max_batches_per_run,
+            not_before=now + timedelta(seconds=60),
+        )
+        session.add_all([backfill, tail])
+        rows.extend([backfill, tail])
+        session.add(
+            AuditLog(
+                user_id=user.id,
+                action="ingest_job.warmup",
+                target_type="market_dataset",
+                target_id=str(dataset.id),
+                outcome="queued",
+                detail={
+                    "history_bars": body.history_bars,
+                    "range_start": start.isoformat(),
+                    "range_end": anchor.isoformat(),
+                },
+            )
+        )
+    await session.commit()
+    for row in rows:
+        await session.refresh(row)
+    return [IngestJobView.model_validate(row) for row in rows]
 
 
 @router.post(

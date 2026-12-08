@@ -135,6 +135,16 @@ class IngestJobCreate(ApiModel):
         return value
 
 
+class WarmupRequest(ApiModel):
+    """Queue deep history for one or more datasets of the caller."""
+
+    dataset_ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
+    history_bars: int = Field(default=1500, ge=120, le=20000)
+    max_batches_per_run: int = Field(default=100, ge=1, le=500)
+    priority: int = Field(default=10, ge=1, le=1000)
+    range_end: datetime | None = None
+
+
 class IngestJobView(ApiModel):
     id: uuid.UUID
     kind: str

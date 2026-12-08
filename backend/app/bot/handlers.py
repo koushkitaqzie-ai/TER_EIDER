@@ -25,7 +25,7 @@ from typing import Any
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot import keyboards, monitor, reporter, watchlist
+from app.bot import history, keyboards, monitor, reporter, watchlist
 from app.bot.config import redact_secrets
 from app.bot.formatting import esc, fmt_decimal, fmt_ts, plan_status_label
 from app.bot.telegram_client import TelegramClient
@@ -390,9 +390,36 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
             tg,
             ctx,
             body,
-            keyboards.kb([[("❌ انصراف", "input:cancel"), ("📋 فهرست ۲۰ ارز", "wl:base20:0")]]),
+            keyboards.kb([[("❌ انصراف", "input:cancel"), ("📋 فهرست ارزها", "wl:base20:0")]]),
             edit=True,
         )
+
+    @router.on_callback("wl:history")
+    async def cb_wl_history(
+        session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str
+    ) -> None:
+        items = await watchlist.ensure_default_watchlist(session)
+        active = [item for item in items if item.status == "active"]
+        sync_queued = await history.ensure_instruments_synced(session, "binance")
+        summary = await history.queue_history_summary(session, active)
+        lines = [
+            "📥 <b>درخواست دریافت تاریخچه کندل‌ها ثبت شد</b>",
+            "",
+            f"• ارزهای فعال: <code>{len(active)}</code>",
+            f"• صف دریافت (Backfill + Tail): <code>{summary.queued}</code>",
+            f"• آماده از قبل: <code>{summary.already_warm}</code>",
+        ]
+        if summary.skipped:
+            lines.append(f"• بدون نماد همگام‌شده در صرافی: <code>{summary.skipped}</code>")
+        if sync_queued:
+            lines.append("• همگام‌سازی فهرست نمادهای صرافی: در صف")
+        if not active:
+            lines.append("\nدیده‌بان خالی است؛ ابتدا ارز اضافه کنید.")
+        lines.append(
+            "\n⏳ دریافت کامل ممکن است چند دقیقه طول بکشد (بسته‌های ۱۰۰۰ کندلی). "
+            "وضعیت را با «بررسی آنی» یا /watchlist ببینید."
+        )
+        await _reply_or_edit(tg, ctx, "\n".join(lines), keyboards.watch_menu_kb(), edit=True)
 
     @router.on_callback("wl:base20:", prefix=True)
     async def cb_wl_base20(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, data: str) -> None:
@@ -401,7 +428,7 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         items = await watchlist.ensure_default_watchlist(session)
         by_sym = {i.symbol: i.status for i in items}
         body = (
-            "📋 <b>فهرست استاندارد ۲۰ ارز مبنا</b>\n"
+            "📋 <b>فهرست ارزهای مبنا (دیده‌بان هوشمند)</b>\n"
             "با لمس هر ارز، به دیده‌بان فعال اضافه (یا در صورت مکث، فعال) می‌شود:"
         )
         await _reply_or_edit(tg, ctx, body, keyboards.base20_kb(by_sym, page), edit=True)
@@ -411,10 +438,17 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         symbol = keyboards.decode_sym(data[len("wl:pick:") :])
         await _clear_input_mode(session, ctx.chat_id)
         item = await watchlist.add_or_activate_symbol(session, symbol)
+        queued, _ = await history.queue_history_jobs(session, [item])
         items = await watchlist.ensure_default_watchlist(session)
         by_sym = {i.symbol: i.status for i in items}
+        history_note = (
+            "📥 تاریخچه کندل‌ها هم در صف دریافت قرار گرفت."
+            if queued
+            else "📚 تاریخچه کندل موردنیاز این ارز از قبل موجود است."
+        )
         body = (
-            f"✅ ارز <b>{esc(item.symbol)}</b> در دیده‌بان <b>فعال</b> شد.\n\n"
+            f"✅ ارز <b>{esc(item.symbol)}</b> در دیده‌بان <b>فعال</b> شد.\n"
+            f"{history_note}\n\n"
             "می‌توانید ارز دیگری انتخاب کنید یا به منوی دیده‌بان بازگردید:"
         )
         await _reply_or_edit(tg, ctx, body, keyboards.base20_kb(by_sym, 0), edit=True)
@@ -1089,9 +1123,9 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
             await tg.send_message(
                 ctx.chat_id,
                 f"⚠️ نماد یا ارز <code>{esc(text_in)}</code> در بازار پشتیبانی‌شده یافت نشد.\n"
-                "لطفاً نام دیگری وارد کنید یا از فهرست ۲۰ ارز مبنا انتخاب نمایید.",
+                "لطفاً نام دیگری وارد کنید یا از فهرست ارزهای مبنا انتخاب نمایید.",
                 reply_markup=keyboards.kb(
-                    [[("📋 فهرست ۲۰ ارز مبنا", "wl:base20:0"), ("❌ انصراف", "input:cancel")]]
+                    [[("📋 فهرست ارزهای مبنا", "wl:base20:0"), ("❌ انصراف", "input:cancel")]]
                 ),
             )
             return

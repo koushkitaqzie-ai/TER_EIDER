@@ -32,6 +32,8 @@ accepts an `environment` field; the environment is a property of the account.
 | `make up` / `make down` | start / stop the stack |
 | `make migrate` | `alembic upgrade head` |
 | `make seed` | create the first owner user from `.env` |
+| `make seed-paper` | create the 50 USDT PAPER pilot account (idempotent) |
+| `make seed-history` | queue a deep candle backfill for the watched symbols |
 | `make test` | full pytest suite against `CTS_TEST_DATABASE_URL` |
 | `make lint` | `ruff check` + `ruff format --check` |
 | `make typecheck` | `mypy app` |

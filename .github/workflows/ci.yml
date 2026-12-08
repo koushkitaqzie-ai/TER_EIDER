@@ -76,6 +76,16 @@ jobs:
           python -m app.cli seed-owner
           python -m app.cli seed-owner
 
+      - name: $50 PAPER pilot account seed (idempotent)
+        working-directory: backend
+        run: |
+          python -m app.cli seed-paper
+          python -m app.cli seed-paper
+
+      - name: Candle history warmup queue (no network)
+        working-directory: backend
+        run: python -m app.cli seed-history
+
       - name: Safety boundary assertions
         working-directory: backend
         run: |

@@ -1,6 +1,7 @@
 """Every constant that changes behaviour lives here, so a diff on this file is
 a diff on the system's decisions."""
 
+from decimal import Decimal
 from enum import Enum
 from typing import Final
 
@@ -15,6 +16,11 @@ INGEST_ENGINE_VERSION: Final[str] = "1.0.1"
 
 # Rule 1. Nothing in this repository may set this to True.
 LIVE_TRADING_SUPPORTED: Final[bool] = False
+
+# Base capital for the first PAPER ("trial") account created by `make seed`.
+# Simulated money only; it exists so the paper engine can size real orders.
+DEFAULT_PAPER_INITIAL_BALANCE: Final[Decimal] = Decimal("50")
+DEFAULT_PAPER_ACCOUNT_NAME: Final[str] = "PAPER-PILOT"
 
 
 class Environment(str, Enum):
