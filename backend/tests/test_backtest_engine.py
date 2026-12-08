@@ -6,7 +6,7 @@ from app.services.backtest_engine import (
     Bar,
     run,
 )
-from app.services.strategies import TrendSmaCross
+from app.services.strategies import MeanReversionZScore, TrendSmaCross
 
 
 def bars(count: int = 200) -> list[Bar]:
@@ -107,3 +107,55 @@ def test_stop_loss_catches_flash_crash() -> None:
     assert stop_trade.exited_at == flash[18].ts
     assert stop_trade.exit_price == Decimal("101") * Decimal("0.9995")
     assert stop_trade.bars_held < no_stop.trades[0].bars_held
+
+
+def _crash_bleed_bars() -> list[Bar]:
+    """Stable base, sharp crash, then a slow bleed that never recovers.
+
+    Mean-reversion enters on the crash and — because prices keep drifting
+    down — the z-score never climbs back to the exit threshold, so a hard
+    stop is the only exit and the signal stays live for re-entries.
+    """
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    prices = [Decimal("100")] * 40
+    price = Decimal("100")
+    for _ in range(5):  # crash 100 -> 80
+        price -= Decimal("4")
+        prices.append(price)
+    for _ in range(60):  # bleed ~-0.3/bar
+        price -= Decimal("0.3")
+        prices.append(price)
+    return [
+        Bar(
+            ts=start + timedelta(hours=index),
+            open=price,
+            high=price + Decimal("1"),
+            low=price - Decimal("1"),
+            close=price,
+            volume=Decimal("100"),
+        )
+        for index, price in enumerate(prices)
+    ]
+
+
+def test_stop_cooldown_blocks_churn() -> None:
+    crash = _crash_bleed_bars()
+    base = dict(
+        initial_cash=Decimal("10000"),
+        fee_bps=Decimal("10"),
+        slippage_bps=Decimal("5"),
+        stop_loss_pct=Decimal("3"),
+    )
+    strategy_params = dict(period=12, enter_z=Decimal("-1.5"), exit_z=Decimal("-0.25"))
+    no_cooldown = run(crash, MeanReversionZScore(**strategy_params), BacktestConfig(**base))
+    with_cooldown = run(
+        crash,
+        MeanReversionZScore(**strategy_params),
+        BacktestConfig(**base, stop_cooldown_bars=6),
+    )
+
+    # The live signal re-enters immediately after every stop without a
+    # cooldown (churn); the cooldown version trades strictly fewer times.
+    assert no_cooldown.trade_count >= 3
+    assert with_cooldown.trade_count < no_cooldown.trade_count
+    assert with_cooldown.final_equity > no_cooldown.final_equity

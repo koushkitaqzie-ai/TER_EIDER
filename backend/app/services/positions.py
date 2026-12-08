@@ -8,6 +8,7 @@ included, mirroring the realized-PnL math in `app/bot/reporter.py`).
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -74,3 +75,19 @@ def stop_hit(close: Decimal, avg_entry: Decimal, stop_loss_pct: Decimal) -> bool
     if avg_entry <= ZERO or stop_loss_pct <= ZERO:
         return False
     return close <= avg_entry * (Decimal("1") - stop_loss_pct / Decimal("100"))
+
+
+def cooldown_active(
+    last_stop_bar_ts: datetime | None,
+    bar_ts: datetime,
+    cooldown_bars: int,
+    timeframe_seconds: int,
+) -> bool:
+    """True while a symbol is still inside its post-stop re-entry cooldown.
+
+    Cooldown is measured in bars from the bar the hard stop fired on:
+    `(bar_ts - last_stop_bar_ts) < cooldown_bars * timeframe_seconds`.
+    """
+    if last_stop_bar_ts is None or cooldown_bars <= 0:
+        return False
+    return (bar_ts - last_stop_bar_ts).total_seconds() < cooldown_bars * timeframe_seconds
