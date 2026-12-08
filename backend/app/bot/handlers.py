@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot import keyboards, monitor, reporter, watchlist
 from app.bot.config import redact_secrets
 from app.bot.formatting import esc, fmt_decimal, fmt_ts, plan_status_label
-from app.bot.telegram_client import TelegramClient
+from app.bot.telegram_client import TelegramClient, TelegramTransportError
 from app.core.constants import API_VERSION, LIVE_TRADING_SUPPORTED, PlanStatus
 from app.models.audit import AuditLog
 from app.models.bot import LiveWindowState, SentAlert, WatchlistItem
@@ -202,16 +202,24 @@ class BotRouter:
         if isinstance(cq, dict):
             data = str(cq.get("data") or "")
             cb_fn = self.resolve_callback(data)
+            # Ack the press BEFORE any handler work: Telegram expires callback
+            # queries in ~30s ("query is too old ..."), and a failed ack is
+            # best-effort only — it must never take down the update loop or
+            # spam the admin chat with transport errors.
+            if ctx.callback_query_id:
+                try:
+                    if cb_fn is not None:
+                        await tg.answer_callback_query(ctx.callback_query_id)
+                    else:
+                        await tg.answer_callback_query(
+                            ctx.callback_query_id,
+                            "این دکمه دیگر معتبر نیست.",
+                        )
+                except TelegramTransportError as exc:
+                    log.warning("callback ack failed: %s", exc.message)
             if cb_fn is not None:
                 await cb_fn(session, tg, ctx, data)
-                if ctx.callback_query_id:
-                    await tg.answer_callback_query(ctx.callback_query_id)
                 return True
-            if ctx.callback_query_id:
-                await tg.answer_callback_query(
-                    ctx.callback_query_id,
-                    "این دکمه دیگر معتبر نیست.",
-                )
             return False
 
         # Stage 3: Slash command handlers
