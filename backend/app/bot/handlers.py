@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy import delete, func, select, text
@@ -33,6 +34,7 @@ from app.core.constants import API_VERSION, LIVE_TRADING_SUPPORTED, PlanStatus
 from app.models.audit import AuditLog
 from app.models.bot import LiveWindowState, SentAlert, WatchlistItem
 from app.models.live import PaperPlan
+from app.services import paper_service
 
 log = logging.getLogger("cts.alert.router")
 
@@ -311,6 +313,20 @@ def _parse_custom_range(raw: str) -> tuple[datetime, datetime] | None:
     if start_dt is None or end_dt is None or start_dt > end_dt:
         return None
     return start_dt, end_dt
+
+
+def _parse_wallet_amount(raw: str) -> Decimal | None:
+    """Parse a positive USDT amount typed by the owner (`50`, `$1,250.5`, `75 USDT`)."""
+    cleaned = raw.strip().replace("$", "").replace(",", "").replace("USDT", "").replace("usdt", "").strip()
+    if not cleaned:
+        return None
+    try:
+        value = Decimal(cleaned)
+    except InvalidOperation:
+        return None
+    if not value.is_finite() or value <= 0 or value > Decimal("10000000"):
+        return None
+    return value
 
 
 def build_router(admin_ids: frozenset[int]) -> BotRouter:
@@ -1006,6 +1022,107 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         )
         await _reply_or_edit(tg, ctx, body, keyboards.settings_menu_kb(state.report_5m_mode), edit=True)
 
+    # --- PAPER Wallet Reset (owner-confirmed, two-step) ---
+    @router.on_callback("wal:ask")
+    async def cb_wal_ask(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str) -> None:
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        state.awaiting_input = "wallet_reset_amount"
+        state.pending_payload = {}
+        snap = await reporter.compute_performance(session)
+        body = (
+            "🔄 <b>ریست کیف پول آزمایشی (PAPER)</b>\n\n"
+            f"• وضعیت فعلی: سرمایه کل <code>{fmt_decimal(snap.current_equity)}</code> "
+            f"{esc(snap.quote_asset)} | موجودی پایه: <code>{fmt_decimal(snap.initial_balance)}</code>\n\n"
+            "پس از <b>تأیید شما</b> انجام می‌شود:\n"
+            "• پاک‌سازی کامل سفارش‌ها، معاملات و تاریخچه عملکرد\n"
+            "• شارژ کیف پول با مبلغ پایه جدید\n"
+            "• پلن‌های فعال حفظ می‌شوند و با کیف پول جدید ادامه می‌دهند\n\n"
+            "مبلغ پایه جدید به دلار را وارد کنید (مثال: <code>50</code>):"
+        )
+        await _reply_or_edit(
+            tg,
+            ctx,
+            body,
+            keyboards.kb([[("❌ انصراف", "input:cancel")]]),
+            edit=True,
+        )
+
+    @router.on_callback("wal:do")
+    async def cb_wal_do(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str) -> None:
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        amount = _parse_wallet_amount(str(state.pending_payload.get("amount", "")))
+        if amount is None:
+            state.awaiting_input = "wallet_reset_amount"
+            state.pending_payload = {}
+            await _reply_or_edit(
+                tg,
+                ctx,
+                "⚠️ مبلغ تأییدشده یافت نشد؛ لطفاً دوباره مبلغ پایه جدید را وارد کنید (مثال: <code>50</code>):",
+                keyboards.kb([[("❌ انصراف", "input:cancel")]]),
+                edit=True,
+            )
+            return
+
+        account = await paper_service.resolve_primary_paper_account(session)
+        try:
+            stats = await paper_service.reset_paper_wallet(
+                session,
+                new_balance=amount,
+                admin_telegram_id=ctx.user_id,
+                account=account,
+            )
+        except LookupError:
+            state.awaiting_input = None
+            state.pending_payload = {}
+            await _reply_or_edit(
+                tg,
+                ctx,
+                "⚠️ حساب کاربری مالک یافت نشد؛ ابتدا دستور <code>make seed</code> را اجرا کنید "
+                "تا حساب ساخته شود، سپس دوباره تلاش کنید.",
+                keyboards.settings_menu_kb(state.report_5m_mode),
+                edit=True,
+            )
+            return
+
+        state.awaiting_input = None
+        state.pending_payload = {}
+        acc = stats["account"]
+        if stats["created"]:
+            body = (
+                "✅ <b>کیف پول آزمایشی جدید ساخته شد</b>\n\n"
+                f"🏦 حساب: <code>{esc(acc.name)}</code>\n"
+                f"💵 موجودی پایه: <code>{fmt_decimal(amount)}</code> {esc(acc.quote_asset)}\n"
+                "📝 ثبت در AuditLog: <code>wallet.create.telegram</code>"
+            )
+        else:
+            body = (
+                "✅ <b>کیف پول آزمایشی ریست شد</b>\n\n"
+                f"🏦 حساب: <code>{esc(acc.name)}</code>\n"
+                f"💵 موجودی پایه: <code>{fmt_decimal(amount)}</code> {esc(acc.quote_asset)} "
+                f"(قبل: <code>{fmt_decimal(stats['old_balance'])}</code>)\n"
+                f"🗑 پاک‌سازی: <code>{stats['orders_deleted']}</code> سفارش، "
+                f"<code>{stats['fills_deleted']}</code> معامله، "
+                f"<code>{stats['decisions_deleted']}</code> رکورد تصمیم، "
+                f"<code>{stats['marks_deleted']}</code> نشانگر equity، "
+                f"<code>{stats['cycles_deleted']}</code> چرخه پلن\n"
+                "📋 پلن‌های فعال بدون تغییر ادامه می‌یابند.\n"
+                "📝 ثبت در AuditLog: <code>wallet.reset.telegram</code>"
+            )
+        await _reply_or_edit(tg, ctx, body, keyboards.settings_menu_kb(state.report_5m_mode), edit=True)
+
+    @router.on_callback("wal:cancel")
+    async def cb_wal_cancel(
+        session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str
+    ) -> None:
+        state = await _clear_input_mode(session, ctx.chat_id)
+        await _reply_or_edit(
+            tg,
+            ctx,
+            "❌ عملیات ریست لغو شد و هیچ تغییری اعمال نگردید.",
+            keyboards.settings_menu_kb(state.report_5m_mode),
+            edit=True,
+        )
+
     @router.on_callback("input:cancel")
     async def cb_input_cancel(
         session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str
@@ -1130,6 +1247,31 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
                     caption=caption,
                     reply_markup=keyboards.export_menu_kb(state.export_format),
                 )
+            return
+
+        if mode == "wallet_reset_amount":
+            amount = _parse_wallet_amount(text_in)
+            if amount is None:
+                await tg.send_message(
+                    ctx.chat_id,
+                    "⚠️ مبلغ نامعتبر است. یک عدد مثبت وارد کنید "
+                    "(مثال: <code>50</code> یا <code>1250.5</code>):",
+                    reply_markup=keyboards.kb([[("❌ انصراف", "input:cancel")]]),
+                )
+                return
+            state.awaiting_input = None
+            state.pending_payload = {"amount": str(amount)}
+            confirm = (
+                "⚠️ <b>تأیید نهایی ریست کیف پول</b>\n\n"
+                f"💵 مبلغ پایه جدید: <code>{fmt_decimal(amount)}</code> USDT\n"
+                "عملیات: پاک‌سازی کامل معاملات و تاریخچه + شارژ مجدد کیف پول.\n"
+                "پلن‌های فعال حفظ می‌شوند. این عملیات قابل بازگشت نیست."
+            )
+            await tg.send_message(
+                ctx.chat_id,
+                confirm,
+                reply_markup=keyboards.wallet_reset_confirm_kb(),
+            )
             return
 
         # Default when not awaiting text: guide user back to inline menu without spam

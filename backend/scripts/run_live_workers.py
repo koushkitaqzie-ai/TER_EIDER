@@ -271,8 +271,8 @@ def main() -> None:
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--migrate-only", action="store_true")
     args = parser.parse_args()
-    if not 60 <= args.seconds <= 210:
-        raise SystemExit("--seconds must be between 60 and 210")
+    if not 60 <= args.seconds <= 20400:
+        raise SystemExit("--seconds must be between 60 and 20400")
 
     try:
         if args.migrate_only:
