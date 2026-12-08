@@ -25,6 +25,19 @@ accepts an `environment` field; the environment is a property of the account.
     make seed        # creates the first owner account
     open http://localhost:5173
 
+## Running on a GitHub Codespace
+
+If you already have a Codespace on this repository, one script does everything
+(`.env` with generated secrets, stack, migrations, owner, 50 USDT PAPER pilot,
+exchange symbol sync, deep candle history):
+
+```bash
+export TG_TOKEN='<botfather token>' TG_ADMIN='<numeric telegram id>'
+bash scripts/codespace_bootstrap.sh
+```
+
+See [`docs/CODESPACE_QUICKSTART_FA.md`](docs/CODESPACE_QUICKSTART_FA.md).
+
 ## Make targets
 
 | target | what it does |
