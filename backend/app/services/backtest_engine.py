@@ -67,6 +67,9 @@ class BacktestConfig:
     slippage_bps: Decimal
     allocation_pct: Decimal = Decimal("80")
     qty_step: Decimal = Decimal("0.00000001")
+    # Hard stop: force an exit on the first bar whose close lands at or
+    # below entry_price * (1 - stop_loss_pct/100). None disables it.
+    stop_loss_pct: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,37 @@ def _sell_price(close: Decimal, slippage_bps: Decimal) -> Decimal:
     return close * (Decimal("1") - slippage_bps / BPS)
 
 
+def _close_position(
+    *,
+    cash: Decimal,
+    quantity: Decimal,
+    entry_price: Decimal,
+    entry_fee: Decimal,
+    entered_at: datetime | None,
+    exited_at: datetime,
+    exit_price: Decimal,
+    fee_bps: Decimal,
+    bars_held: int,
+) -> tuple[Decimal, "Trade"]:
+    """Settle an open long at `exit_price` and return (cash_after, trade)."""
+    gross = quantity * exit_price
+    exit_fee = gross * fee_bps / BPS
+    total_cost = quantity * entry_price + entry_fee
+    proceeds = gross - exit_fee
+    return_pct = (proceeds - total_cost) / total_cost * HUNDRED
+    trade = Trade(
+        entered_at=entered_at or exited_at,
+        exited_at=exited_at,
+        quantity=quantity,
+        entry_price=entry_price,
+        exit_price=exit_price,
+        fee_paid=entry_fee + exit_fee,
+        return_pct=return_pct,
+        bars_held=bars_held,
+    )
+    return cash + gross - exit_fee, trade
+
+
 def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
     if len(bars) < strategy.warmup():
         raise ValueError("insufficient bars")
@@ -148,7 +182,30 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
         bar = window.current
         signal = strategy.decide(window, quantity > ZERO)
 
-        if signal is Signal.ENTER_LONG and quantity == ZERO:
+        stop_level = (
+            entry_price * (Decimal("1") - config.stop_loss_pct / HUNDRED)
+            if quantity > ZERO and config.stop_loss_pct is not None
+            else None
+        )
+
+        if stop_level is not None and bar.close <= stop_level:
+            # Hard stop: close-based exit at the first bar that breaches
+            # the entry-price stop, regardless of what the strategy says.
+            cash, stop_trade = _close_position(
+                cash=cash,
+                quantity=quantity,
+                entry_price=entry_price,
+                entry_fee=entry_fee,
+                entered_at=entered_at,
+                exited_at=bar.ts,
+                exit_price=_sell_price(bar.close, config.slippage_bps),
+                fee_bps=config.fee_bps,
+                bars_held=window.index - entry_index,
+            )
+            trades.append(stop_trade)
+            quantity = ZERO
+
+        elif signal is Signal.ENTER_LONG and quantity == ZERO:
             price = _buy_price(bar.close, config.slippage_bps)
             budget = cash * config.allocation_pct / HUNDRED
             fee_rate = config.fee_bps / BPS
@@ -163,25 +220,18 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
                 quantity = ZERO
 
         elif signal is Signal.EXIT and quantity > ZERO:
-            price = _sell_price(bar.close, config.slippage_bps)
-            gross = quantity * price
-            exit_fee = gross * config.fee_bps / BPS
-            cash += gross - exit_fee
-            total_cost = quantity * entry_price + entry_fee
-            proceeds = gross - exit_fee
-            return_pct = (proceeds - total_cost) / total_cost * HUNDRED
-            trades.append(
-                Trade(
-                    entered_at=entered_at or bar.ts,
-                    exited_at=bar.ts,
-                    quantity=quantity,
-                    entry_price=entry_price,
-                    exit_price=price,
-                    fee_paid=entry_fee + exit_fee,
-                    return_pct=return_pct,
-                    bars_held=window.index - entry_index,
-                )
+            cash, exit_trade = _close_position(
+                cash=cash,
+                quantity=quantity,
+                entry_price=entry_price,
+                entry_fee=entry_fee,
+                entered_at=entered_at,
+                exited_at=bar.ts,
+                exit_price=_sell_price(bar.close, config.slippage_bps),
+                fee_bps=config.fee_bps,
+                bars_held=window.index - entry_index,
             )
+            trades.append(exit_trade)
             quantity = ZERO
 
         equity = cash + quantity * bar.close
@@ -193,24 +243,18 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
 
     if quantity > ZERO:
         bar = bars[-1]
-        price = _sell_price(bar.close, config.slippage_bps)
-        gross = quantity * price
-        exit_fee = gross * config.fee_bps / BPS
-        cash += gross - exit_fee
-        total_cost = quantity * entry_price + entry_fee
-        proceeds = gross - exit_fee
-        trades.append(
-            Trade(
-                entered_at=entered_at or bar.ts,
-                exited_at=bar.ts,
-                quantity=quantity,
-                entry_price=entry_price,
-                exit_price=price,
-                fee_paid=entry_fee + exit_fee,
-                return_pct=(proceeds - total_cost) / total_cost * HUNDRED,
-                bars_held=len(bars) - 1 - entry_index,
-            )
+        cash, final_trade = _close_position(
+            cash=cash,
+            quantity=quantity,
+            entry_price=entry_price,
+            entry_fee=entry_fee,
+            entered_at=entered_at,
+            exited_at=bar.ts,
+            exit_price=_sell_price(bar.close, config.slippage_bps),
+            fee_bps=config.fee_bps,
+            bars_held=len(bars) - 1 - entry_index,
         )
+        trades.append(final_trade)
 
     count = len(trades)
     wins = sum(1 for t in trades if t.return_pct > ZERO)
