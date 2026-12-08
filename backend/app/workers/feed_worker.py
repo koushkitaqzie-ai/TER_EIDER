@@ -193,7 +193,7 @@ async def _process_one() -> bool:
             "claimed_by": None,
             "claimed_at": None,
         }
-        if attempts < 5:
+        if attempts < ingest.MAX_JOB_ATTEMPTS:
             values |= {
                 "status": IngestStatus.PENDING.value,
                 "not_before": datetime.now(UTC) + timedelta(minutes=2**attempts),

@@ -45,7 +45,9 @@ class WatchlistItem(Base, TimestampMixin):
     symbol: Mapped[str] = mapped_column(String(32), nullable=False)
     base_asset: Mapped[str] = mapped_column(String(16), nullable=False)
     quote_asset: Mapped[str] = mapped_column(String(16), nullable=False, default="USDT")
-    exchange_code: Mapped[str] = mapped_column(String(16), nullable=False, default="binance")
+    # kraken, not binance: GitHub-hosted runners carry US IPs and
+    # api.binance.com answers them HTTP 451 — no market data ever.
+    exchange_code: Mapped[str] = mapped_column(String(16), nullable=False, default="kraken")
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
     is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     display_order: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
