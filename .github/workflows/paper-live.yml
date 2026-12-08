@@ -33,13 +33,6 @@ jobs:
     env:
       CTS_ENV: production
       CTS_LOG_LEVEL: INFO
-      CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
-      CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_ADMIN_IDS: ${{ secrets.TELEGRAM_ADMIN_IDS }}
-      TELEGRAM_POLL_TIMEOUT_SECONDS: "10"
-      TELEGRAM_MONITOR_INTERVAL_SECONDS: "5"
-      TELEGRAM_LIVE_REFRESH_SECONDS: "15"
 
     steps:
       - name: Checkout
@@ -59,12 +52,28 @@ jobs:
 
       - name: Validate secrets and PAPER-only safety lock
         working-directory: backend
+        env:
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_IDS: ${{ secrets.TELEGRAM_ADMIN_IDS }}
         run: python -m scripts.run_live_workers --preflight-only
 
       - name: Apply safe, forward-only database migrations
         working-directory: backend
+        env:
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
         run: alembic upgrade head
 
       - name: Run bounded persistent PAPER window
         working-directory: backend
+        env:
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_IDS: ${{ secrets.TELEGRAM_ADMIN_IDS }}
+          TELEGRAM_POLL_TIMEOUT_SECONDS: "10"
+          TELEGRAM_MONITOR_INTERVAL_SECONDS: "5"
+          TELEGRAM_LIVE_REFRESH_SECONDS: "15"
         run: python -m scripts.run_live_workers --seconds 150
