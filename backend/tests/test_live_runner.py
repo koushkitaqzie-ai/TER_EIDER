@@ -1,11 +1,15 @@
-from scripts.run_live_workers import redact_line, worker_environment
+from scripts.run_live_workers import _is_loopback_host, redact_line, worker_environment
 
 
 def test_live_worker_log_redaction_covers_credentials_database_and_admin_ids():
     token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
     secret_key = "a-very-long-secret-key-that-must-not-leak"
     database_url = "postgresql+psycopg://cts:private-password@db.example.test:5432/cts?sslmode=require"
-    line = f"sending bot{token} with key {secret_key} using {database_url}; admin chat=987654321"
+    internal_id = "123e4567-e89b-42d3-a456-426614174000"
+    line = (
+        f"sending bot{token} with key {secret_key} using {database_url}; "
+        f"admin chat=987654321 alert={internal_id}"
+    )
 
     safe = redact_line(line, (token, secret_key), (987654321,))
 
@@ -17,6 +21,16 @@ def test_live_worker_log_redaction_covers_credentials_database_and_admin_ids():
     assert "[REDACTED_BOT_TOKEN]" in safe
     assert "[REDACTED_ADMIN_ID]" in safe
     assert "[REDACTED_DATABASE_URL]" in safe
+    assert internal_id not in safe
+    assert "[REDACTED_ID]" in safe
+
+
+def test_loopback_database_can_use_local_postgres_without_tls_but_remote_cannot():
+    assert _is_loopback_host("localhost")
+    assert _is_loopback_host("127.0.0.1")
+    assert _is_loopback_host("::1")
+    assert not _is_loopback_host("db.example.test")
+    assert not _is_loopback_host(None)
 
 
 def test_worker_environment_exposes_telegram_credentials_only_to_alert_worker():

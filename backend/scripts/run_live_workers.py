@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import os
 import re
 import signal
@@ -82,9 +83,25 @@ def redact_line(line: str, secrets: Iterable[str], admin_ids: Iterable[int]) -> 
         "[REDACTED_DATABASE_URL]",
         safe,
     )
+    safe = re.sub(
+        r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b",
+        "[REDACTED_ID]",
+        safe,
+    )
     for admin_id in admin_ids:
         safe = re.sub(rf"(?<!\d){admin_id}(?!\d)", "[REDACTED_ADMIN_ID]", safe)
     return safe.rstrip("\r\n")
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 def preflight() -> tuple[BotConfig, tuple[str, ...]]:
@@ -107,8 +124,10 @@ def preflight() -> tuple[BotConfig, tuple[str, ...]]:
     sslmode = database_url.query.get("sslmode")
     if isinstance(sslmode, tuple):
         sslmode = sslmode[0] if sslmode else None
-    if sslmode not in {"require", "verify-ca", "verify-full"}:
-        raise ValueError("CTS_DATABASE_URL must enable TLS with sslmode=require or stronger")
+    if sslmode not in {"require", "verify-ca", "verify-full"} and not (
+        _is_loopback_host(database_url.host) and sslmode in {None, "disable", "prefer"}
+    ):
+        raise ValueError("Remote CTS_DATABASE_URL must enable TLS with sslmode=require or stronger")
 
     # Refuse accidental exchange credentials even if someone adds them to the job.
     forbidden_prefixes = (
