@@ -1,0 +1,114 @@
+from decimal import Decimal
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from app.bot.reporter import HORIZON_PROBES
+from app.core.constants import PlanStatus
+from app.models.bot import WatchlistItem
+from app.models.feed import ExchangeInstrument
+from app.models.live import PaperPlan, PaperPlanLeg
+from app.models.portfolio import PortfolioPolicy
+from app.services import strategies
+from scripts import provision_paper_plan
+from tests import factories
+
+
+async def _seed(db) -> None:
+    owner = await factories.user(db, f"prov-{uuid4().hex[:6]}@example.test")
+    await factories.account(db, owner, environment="paper")
+    exchange_instrument = ExchangeInstrument(
+        exchange_code="binance",
+        symbol_internal="BTC/USDT",
+        symbol_external=f"BTCUSDT-{uuid4().hex[:6]}",
+        base_asset="BTC",
+        quote_asset="USDT",
+        tick_size=Decimal("0.01"),
+        qty_step=Decimal("0.00001"),
+        min_qty=Decimal("0.00001"),
+        min_notional=Decimal("5"),
+        is_tradable=True,
+    )
+    db.add(exchange_instrument)
+    await db.flush()
+    dataset = await factories.dataset_with_bars(db, owner, count=80)
+    dataset.instrument_id = exchange_instrument.id
+    db.add(
+        WatchlistItem(
+            symbol="BTC/USDT",
+            base_asset="BTC",
+            quote_asset="USDT",
+            exchange_code="binance",
+        )
+    )
+    await db.commit()
+
+
+async def test_provision_creates_four_running_plans(db) -> None:
+    await _seed(db)
+
+    lines = await provision_paper_plan.provision(db)
+    assert any("created" in line for line in lines)
+
+    plans = list((await db.execute(select(PaperPlan))).scalars())
+    assert len(plans) == 4
+    assert {plan.name for plan in plans} == {
+        "z25-ultra-short",
+        "z25-short",
+        "z25-mid",
+        "z25-long",
+    }
+    for plan in plans:
+        assert plan.status == PlanStatus.RUNNING.value
+        assert plan.stop_loss_pct == Decimal("3")
+        assert plan.risk_per_trade_pct == Decimal("1")
+        assert plan.timeframe == "1h"
+
+    # one BTC leg per plan with the data-picked params
+    legs = list((await db.execute(select(PaperPlanLeg))).scalars())
+    assert len(legs) == 4
+    by_plan = {leg.horizon: leg for leg in legs}
+    assert by_plan["ultra_short"].params["enter_z"] == "-2.5"
+    assert by_plan["ultra_short"].params["period"] == 12
+    assert by_plan["short"].params["enter_z"] == "-3.0"
+    assert by_plan["short"].params["period"] == 30
+    assert by_plan["mid"].params == dict(HORIZON_PROBES["mid"][1])
+    assert by_plan["long"].params == dict(HORIZON_PROBES["long"][1])
+
+    # policy was auto-created
+    policies = list((await db.execute(select(PortfolioPolicy))).scalars())
+    assert len(policies) == 1
+
+
+async def test_provision_is_idempotent(db) -> None:
+    await _seed(db)
+    await provision_paper_plan.provision(db)
+
+    second_lines = await provision_paper_plan.provision(db)
+    assert any("existing" in line for line in second_lines)
+    assert all("+0" in line for line in second_lines if line.startswith("- **"))
+
+    plans = list((await db.execute(select(PaperPlan))).scalars())
+    legs = list((await db.execute(select(PaperPlanLeg))).scalars())
+    assert len(plans) == 4
+    assert len(legs) == 4
+
+
+def test_plan_specs_build_and_anchor_to_reporter_probes() -> None:
+    assert [spec["horizon"] for spec in provision_paper_plan.PLAN_SPECS] == [
+        "ultra_short",
+        "short",
+        "mid",
+        "long",
+    ]
+    for spec in provision_paper_plan.PLAN_SPECS:
+        probe_code, probe_params = HORIZON_PROBES[spec["horizon"]]
+        assert spec["code"] == probe_code
+        # every probe key survives; overrides may only re-value, not drop
+        assert set(spec["params"]) == set(probe_params)
+        strategy = strategies.build(spec["code"], provision_paper_plan.LEG_VERSION, spec["params"])
+        assert strategy.warmup() >= 1
+    # the z25 overrides are the data-picked thresholds (Issue #14)
+    ultra, short = provision_paper_plan.PLAN_SPECS[0], provision_paper_plan.PLAN_SPECS[1]
+    assert ultra["params"]["enter_z"] == "-2.5"
+    assert short["params"]["enter_z"] == "-3.0"

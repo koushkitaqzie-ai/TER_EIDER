@@ -1,0 +1,56 @@
+name: Provision paper plans
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: cts-provision-paper-plans
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    name: Find-or-create the data-picked paper plans
+    environment: paper-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend runtime
+        run: pip install -r backend/requirements.txt
+
+      - name: Provision plans
+        env:
+          CTS_ENV: production
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+        run: |
+          cd backend
+          python -m scripts.provision_paper_plan --out /tmp/provision_paper_plan.md
+
+      - name: Publish provisioning report
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f /tmp/provision_paper_plan.md ]; then
+            echo "# Paper plan provisioning" > /tmp/provision_paper_plan.md
+            echo "" >> /tmp/provision_paper_plan.md
+            echo "Step \`Provision plans\` produced no report file - check the Actions run." >> /tmp/provision_paper_plan.md
+          fi
+          NUM=$(gh issue list --state all --search "Paper plan provisioning in:title" --json number -q '.[0].number' | head -1)
+          if [ -n "$NUM" ]; then
+            gh issue edit "$NUM" --body-file /tmp/provision_paper_plan.md
+          else
+            gh issue create --title "Paper plan provisioning" --body-file /tmp/provision_paper_plan.md
+          fi
