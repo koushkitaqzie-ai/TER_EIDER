@@ -28,6 +28,7 @@ from app.services import (
     equity,
     paper_service,
     portfolio_service,
+    positions,
     quotes,
     scoring,
     strategies,
@@ -130,6 +131,9 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
         for row in view["wallets"]
         if row["asset"] != account.quote_asset and Decimal(row["total"]) > ZERO
     }
+    # Average entry price per open long (derived from fills) — used by the
+    # plan's hard stop-loss below. Skipped entirely while flat.
+    avg_entries = await positions.open_avg_entries(session, account.id) if held else {}
     counts = {
         "legs": len(legs),
         "skipped": 0,
@@ -198,6 +202,30 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
         closes = [bar.close for bar in bars]
         regime = RegimeDetector().replay(closes[-REGIME_LOOKBACK_BARS:]).regime.value
         in_position = leg.symbol.split("/")[0] in held
+        if in_position and plan.stop_loss_pct > ZERO:
+            avg_entry = avg_entries.get(leg.symbol)
+            if avg_entry is not None and positions.stop_hit(bars[-1].close, avg_entry, plan.stop_loss_pct):
+                # Hard stop breached: force the exit regardless of the
+                # strategy signal. The plan's stop_loss_pct was already
+                # priced into scoring as stop_distance_bps — this pulls
+                # the trigger that scoring assumed existed.
+                counts["signals"] += 1
+                exits.append(leg)
+                _record(
+                    session,
+                    plan,
+                    "stop_loss",
+                    "triggered",
+                    None,
+                    {
+                        "symbol": leg.symbol,
+                        "close": str(bars[-1].close),
+                        "avg_entry": str(avg_entry),
+                        "stop_loss_pct": str(plan.stop_loss_pct),
+                        "bar_ts": bar_ts.isoformat(),
+                    },
+                )
+                continue
         signal = strategy.decide(BarWindow.at_end(bars), in_position)
         if signal is Signal.HOLD:
             continue

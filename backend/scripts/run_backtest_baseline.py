@@ -1,9 +1,18 @@
-"""Baseline backtest of the four horizon strategies over stored candles.
+"""Baseline backtest of the horizon strategies — with stop-loss variants.
 
 Read-only against the configured database: for every active watchlist
 symbol it picks the latest dataset (same selection rule the live report
-uses), replays it through the exact `HORIZON_PROBES` strategies that
-power the Telegram report, and writes a markdown report.
+uses) and replays it through the `HORIZON_PROBES` strategies under a
+small matrix of variants:
+
+- ``legacy``          — pre-stop parameters exactly as shipped (no stop)
+- ``stop_2pct``       — legacy + hard 2% stop below entry
+- ``stop_3pct``       — legacy + hard 3% stop below entry
+- ``stop_5pct``       — legacy + hard 5% stop below entry
+- ``strict_stop3pct`` — 3% stop + stricter ultra_short entry (z <= -2.0)
+
+The report aggregates every (variant, horizon) pair and includes
+per-symbol detail for ``legacy`` and for the best-performing variant.
 
 Usage:
     CTS_DATABASE_URL=... CTS_SECRET_KEY=... \\
@@ -33,6 +42,37 @@ from app.services.backtest_service import load_bars
 INITIAL_CASH = Decimal("1000")
 DEFAULT_FEE_BPS = 10
 DEFAULT_SLIPPAGE_BPS = 5
+
+VARIANTS = (
+    "legacy",
+    "stop_2pct",
+    "stop_3pct",
+    "stop_5pct",
+    "strict_stop3pct",
+)
+
+
+def variant_setup(variant: str) -> tuple[dict[str, tuple[str, dict]], Decimal | None]:
+    """Return (horizon -> (code, params), stop_loss_pct) for a variant."""
+    probes: dict[str, tuple[str, dict]] = {
+        horizon: (code, dict(params)) for horizon, (code, params) in HORIZON_PROBES.items()
+    }
+    stop: Decimal | None = None
+    if variant == "legacy":
+        pass
+    elif variant == "stop_2pct":
+        stop = Decimal("2")
+    elif variant == "stop_3pct":
+        stop = Decimal("3")
+    elif variant == "stop_5pct":
+        stop = Decimal("5")
+    elif variant == "strict_stop3pct":
+        stop = Decimal("3")
+        code, params = probes["ultra_short"]
+        probes["ultra_short"] = (code, {**params, "enter_z": "-2.0"})
+    else:  # pragma: no cover - variant list is a module constant
+        raise ValueError(f"unknown variant: {variant}")
+    return probes, stop
 
 
 def _fmt(value: Decimal, places: int = 2) -> str:
@@ -96,12 +136,6 @@ async def _run(out_path: Path) -> int:
         if not symbols:
             raise RuntimeError("watchlist is empty")
 
-        config = BacktestConfig(
-            initial_cash=INITIAL_CASH,
-            fee_bps=Decimal(fee_bps),
-            slippage_bps=Decimal(slippage_bps),
-        )
-
         for symbol in symbols:
             dataset = await _latest_dataset(session, symbol)
             if dataset is None:
@@ -117,34 +151,43 @@ async def _run(out_path: Path) -> int:
                 f"{bars[0].ts:%Y-%m-%d %H:%M} .. {bars[-1].ts:%Y-%m-%d %H:%M} (UTC)"
             )
 
-            for horizon, (code, params) in HORIZON_PROBES.items():
-                strategy = strategies.build(code, "1.0.0", params)
-                if len(bars) < strategy.warmup():
-                    skipped.append(f"{symbol}/{horizon}: {len(bars)} bars < warmup {strategy.warmup()}")
-                    continue
-                result: BacktestResult = run(bars, strategy, config)
-                ret = (result.final_equity / INITIAL_CASH - Decimal(1)) * Decimal(100)
-                rows.append(
-                    {
-                        "symbol": symbol,
-                        "horizon": horizon,
-                        "strategy": code,
-                        "trades": result.trade_count,
-                        "win_rate": result.win_rate_pct,
-                        "return_pct": ret,
-                        "max_dd": result.max_drawdown_pct,
-                        "final": result.final_equity,
-                        "avg_bars": result.avg_bars_held,
-                    }
+            for variant in VARIANTS:
+                probes, stop_pct = variant_setup(variant)
+                config = BacktestConfig(
+                    initial_cash=INITIAL_CASH,
+                    fee_bps=Decimal(fee_bps),
+                    slippage_bps=Decimal(slippage_bps),
+                    stop_loss_pct=stop_pct,
                 )
+                for horizon, (code, params) in probes.items():
+                    strategy = strategies.build(code, "1.0.0", params)
+                    if len(bars) < strategy.warmup():
+                        skipped.append(f"{symbol}/{horizon}: {len(bars)} bars < warmup {strategy.warmup()}")
+                        continue
+                    result: BacktestResult = run(bars, strategy, config)
+                    ret = (result.final_equity / INITIAL_CASH - Decimal(1)) * Decimal(100)
+                    rows.append(
+                        {
+                            "variant": variant,
+                            "symbol": symbol,
+                            "horizon": horizon,
+                            "strategy": code,
+                            "trades": result.trade_count,
+                            "win_rate": result.win_rate_pct,
+                            "return_pct": ret,
+                            "max_dd": result.max_drawdown_pct,
+                            "final": result.final_equity,
+                            "avg_bars": result.avg_bars_held,
+                        }
+                    )
 
     await engine.dispose()
 
-    # ---- aggregate per horizon -------------------------------------------------
-    aggregates: dict[str, dict] = {}
+    # ---- aggregate per (variant, horizon) ------------------------------------
+    aggregates: dict[tuple[str, str], dict] = {}
     for row in rows:
         agg = aggregates.setdefault(
-            row["horizon"],
+            (row["variant"], row["horizon"]),
             {
                 "strategy": row["strategy"],
                 "symbols": 0,
@@ -160,6 +203,15 @@ async def _run(out_path: Path) -> int:
         agg["returns"].append(row["return_pct"])
         agg["worst_dd"] = max(agg["worst_dd"], row["max_dd"])
 
+    # best variant = highest mean return across all its runs (legacy included,
+    # so "nothing helps" is reported honestly)
+    variant_mean: dict[str, Decimal] = {}
+    for variant in VARIANTS:
+        variant_rows = [r["return_pct"] for r in rows if r["variant"] == variant]
+        if variant_rows:
+            variant_mean[variant] = sum(variant_rows) / len(variant_rows)
+    best_variant = max(variant_mean, key=lambda name: variant_mean[name]) if variant_mean else "legacy"
+
     horizon_order = list(HORIZON_PROBES)
     now = datetime.now(UTC)
 
@@ -171,40 +223,51 @@ async def _run(out_path: Path) -> int:
         f"- Costs: fee `{fee_bps}` bps, slippage `{slippage_bps}` bps, "
         f"initial cash `{INITIAL_CASH}` per symbol, allocation `80%`"
     )
-    lines.append("- Strategies: exact `HORIZON_PROBES` configs used by the live Telegram report")
-    lines.append("")
-    lines.append("## Aggregate by horizon")
-    lines.append("")
-    lines.append("| horizon | strategy | symbols | trades | win rate % | avg return % | worst maxDD % |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|")
-    for horizon in horizon_order:
-        agg_row = aggregates.get(horizon)
-        if not agg_row or agg_row["trades"] == 0:
-            lines.append(f"| {horizon} | {HORIZON_PROBES[horizon][0]} | 0 | 0 | - | - | - |")
-            continue
-        win = agg_row["win_num"] / agg_row["trades"]
-        avg_ret = sum(agg_row["returns"]) / len(agg_row["returns"])
-        lines.append(
-            f"| {horizon} | {agg_row['strategy']} | {agg_row['symbols']} | {agg_row['trades']} "
-            f"| {_fmt(win)} | {_fmt(avg_ret)} | {_fmt(agg_row['worst_dd'])} |"
-        )
-    lines.append("")
-    lines.append("## Per-symbol detail")
-    lines.append("")
     lines.append(
-        "| symbol | horizon | trades | win rate % | return % | maxDD % | final equity | avg bars held |"
+        "- Strategies: `HORIZON_PROBES` as used by the live Telegram report; "
+        f"variants: `{', '.join(VARIANTS)}`"
     )
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
-    for horizon in horizon_order:
-        for row in rows:
-            if row["horizon"] != horizon:
+    lines.append("")
+    lines.append("## Variant comparison (aggregate)")
+    lines.append("")
+    lines.append("| variant | horizon | symbols | trades | win rate % | avg return % | worst maxDD % |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|")
+    for variant in VARIANTS:
+        for horizon in horizon_order:
+            pair = aggregates.get((variant, horizon))
+            if not pair or pair["trades"] == 0:
+                lines.append(f"| {variant} | {horizon} | 0 | 0 | - | - | - |")
                 continue
+            win = pair["win_num"] / pair["trades"]
+            avg_ret = sum(pair["returns"]) / len(pair["returns"])
             lines.append(
-                f"| {row['symbol']} | {row['horizon']} | {row['trades']} "
-                f"| {_fmt(row['win_rate'])} | {_fmt(row['return_pct'])} "
-                f"| {_fmt(row['max_dd'])} | {_fmt(row['final'])} | {_fmt(row['avg_bars'], 1)} |"
+                f"| {variant} | {horizon} | {pair['symbols']} | {pair['trades']} "
+                f"| {_fmt(win)} | {_fmt(avg_ret)} | {_fmt(pair['worst_dd'])} |"
             )
     lines.append("")
+    lines.append(
+        f"**Best variant by mean return: `{best_variant}` "
+        f"({_fmt(variant_mean.get(best_variant, Decimal(0)))}%)**"
+    )
+    lines.append("")
+    for detail_variant in dict.fromkeys(("legacy", best_variant)):
+        lines.append(f"## Per-symbol detail — {detail_variant}")
+        lines.append("")
+        lines.append(
+            "| symbol | horizon | trades | win rate % | return % | maxDD % | final equity | avg bars held |"
+        )
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+        for horizon in horizon_order:
+            for row in rows:
+                if row["variant"] != detail_variant or row["horizon"] != horizon:
+                    continue
+                lines.append(
+                    f"| {row['symbol']} | {row['horizon']} | {row['trades']} "
+                    f"| {_fmt(row['win_rate'])} | {_fmt(row['return_pct'])} "
+                    f"| {_fmt(row['max_dd'])} | {_fmt(row['final'])} "
+                    f"| {_fmt(row['avg_bars'], 1)} |"
+                )
+        lines.append("")
     lines.append("## Data coverage")
     lines.append("")
     lines.extend(f"- {note}" for note in data_notes)
@@ -216,12 +279,12 @@ async def _run(out_path: Path) -> int:
     lines.append("")
 
     out_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"report written to {out_path} ({len(rows)} runs, {len(skipped)} skipped)")
+    print(f"report written to {out_path} ({len(rows)} runs, {len(skipped)} skipped, best={best_variant})")
     return 0
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Baseline backtest report")
+    parser = argparse.ArgumentParser(description="Baseline backtest report with variants")
     parser.add_argument("--out", default="backtest_baseline.md")
     args = parser.parse_args()
     raise SystemExit(asyncio.run(main(Path(args.out))))
