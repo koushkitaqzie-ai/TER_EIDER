@@ -32,13 +32,6 @@ from app.models.feed import ExchangeInstrument, IngestJob
 from app.models.live import PaperPlan, PaperPlanLeg
 from app.models.market import MarketDataset
 
-ACTIVE_JOB_STATUSES = (
-    IngestStatus.PENDING.value,
-    IngestStatus.RUNNING.value,
-    IngestStatus.PAUSED.value,
-    IngestStatus.BACKING_OFF.value,
-)
-
 # The scanner reads the newest 120 candles and the hungriest probe warms up on
 # 56 bars; anything at or above REQUIRED_BARS satisfies every horizon.
 REQUIRED_BARS = 120
@@ -79,38 +72,60 @@ async def _ensure_owner(session: AsyncSession, stats: dict[str, int]) -> User:
     return owner
 
 
-async def _has_active_job(
+async def _latest_job(
     session: AsyncSession,
     kind: str,
     *,
     dataset_id=None,
     exchange_code: str | None = None,
-) -> bool:
-    stmt = select(IngestJob.id).where(
-        IngestJob.kind == kind,
-        IngestJob.status.in_(ACTIVE_JOB_STATUSES),
-    )
+) -> IngestJob | None:
+    stmt = select(IngestJob).where(IngestJob.kind == kind)
     if dataset_id is not None:
         stmt = stmt.where(IngestJob.dataset_id == dataset_id)
     if exchange_code is not None:
         stmt = stmt.where(IngestJob.exchange_code == exchange_code)
-    return (await session.execute(stmt.limit(1))).first() is not None
+    stmt = stmt.order_by(IngestJob.created_at.desc()).limit(1)
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
-async def _has_deep_backfill(session: AsyncSession, dataset_id, deep_start) -> bool:
-    """True when a backfill already reaches back to `deep_start` (or deeper).
+def _revive(job: IngestJob, now: datetime) -> bool:
+    """Re-arm a FAILED job instead of inserting a duplicate row.
 
-    A shallower historical attempt (e.g. the early 300-bar bootstrap) does not
-    count, so deploying a bigger depth upgrades existing datasets exactly once;
-    the fixed `range_start` only gets deeper relative to "now - 2 years", so
-    this can never re-trigger in a loop.
+    Guards used to look only at *active* statuses, so once a job hit FAILED
+    every 60s bootstrap pass inserted a fresh one — an unbounded row/API
+    churn while the underlying failure (e.g. a geo-blocked exchange)
+    persisted. Reviving keeps exactly one row per job slot and still lets
+    the pipeline recover when the failure clears.
     """
-    stmt = select(IngestJob.id).where(
-        IngestJob.kind == IngestKind.BACKFILL.value,
-        IngestJob.dataset_id == dataset_id,
-        IngestJob.range_start <= deep_start,
+    if job.status != IngestStatus.FAILED.value:
+        return False
+    job.status = IngestStatus.PENDING.value
+    job.attempts = 0
+    job.not_before = now
+    job.claimed_by = None
+    job.claimed_at = None
+    return True
+
+
+async def _latest_deep_backfill(session: AsyncSession, dataset_id, deep_start) -> IngestJob | None:
+    """Newest backfill whose range reaches back to `deep_start` (or deeper).
+
+    Shallower historical attempts (e.g. the early 300-bar bootstrap) do not
+    count, so a bigger depth upgrades existing datasets exactly once; the
+    fixed `range_start` only drifts deeper relative to "now - 2 years", so
+    this guard can never re-trigger in a loop.
+    """
+    stmt = (
+        select(IngestJob)
+        .where(
+            IngestJob.kind == IngestKind.BACKFILL.value,
+            IngestJob.dataset_id == dataset_id,
+            IngestJob.range_start <= deep_start,
+        )
+        .order_by(IngestJob.created_at.desc())
+        .limit(1)
     )
-    return (await session.execute(stmt.limit(1))).first() is not None
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 async def _ensure_series_jobs(
@@ -127,30 +142,35 @@ async def _ensure_series_jobs(
         return
 
     deep_start = now - timedelta(seconds=step * BACKFILL_BARS)
-    if (dataset.row_count or 0) < BACKFILL_BARS and not await _has_deep_backfill(
-        session, dataset.id, deep_start
-    ):
-        session.add(
-            IngestJob(
-                user_id=user_id,
-                kind=IngestKind.BACKFILL.value,
-                exchange_code=dataset.exchange_code,
-                instrument_id=instrument.id,
-                dataset_id=dataset.id,
-                status=IngestStatus.PENDING.value,
-                priority=_BACKFILL_PRIORITY,
-                range_start=deep_start,
-                range_end=None,
-                cursor_ts=deep_start,
-                # Two years at 500-1000 bars/request is ~18-36 batches; 60 lets
-                # a single claim finish the whole history in one pass.
-                max_batches_per_run=60,
-                not_before=now,
+    if (dataset.row_count or 0) < BACKFILL_BARS:
+        deep = await _latest_deep_backfill(session, dataset.id, deep_start)
+        if deep is None:
+            session.add(
+                IngestJob(
+                    user_id=user_id,
+                    kind=IngestKind.BACKFILL.value,
+                    exchange_code=dataset.exchange_code,
+                    instrument_id=instrument.id,
+                    dataset_id=dataset.id,
+                    status=IngestStatus.PENDING.value,
+                    priority=_BACKFILL_PRIORITY,
+                    range_start=deep_start,
+                    range_end=None,
+                    cursor_ts=deep_start,
+                    # Two years at 500-1000 bars/request is ~18-36 batches; 60
+                    # lets a single claim finish the whole history in one pass.
+                    max_batches_per_run=60,
+                    not_before=now,
+                )
             )
-        )
-        stats["backfills"] += 1
+            stats["backfills"] += 1
+        elif _revive(deep, now):
+            stats["backfills"] += 1
 
-    if not await _has_active_job(session, IngestKind.TAIL.value, dataset_id=dataset.id):
+    tail = await _latest_job(session, IngestKind.TAIL.value, dataset_id=dataset.id)
+    if tail is None or tail.status == IngestStatus.COMPLETED.value:
+        # A COMPLETED tail means the worker died between finishing the run and
+        # re-queueing it at the next bar close — start a fresh one.
         session.add(
             IngestJob(
                 user_id=user_id,
@@ -164,6 +184,8 @@ async def _ensure_series_jobs(
                 not_before=now,
             )
         )
+        stats["tails"] += 1
+    elif _revive(tail, now):
         stats["tails"] += 1
 
 
@@ -214,11 +236,20 @@ async def ensure_watchlist_market_data(
                     )
                 ).scalar_one_or_none()
                 if instrument is None:
-                    if not await _has_active_job(
+                    sync = await _latest_job(
                         session,
                         IngestKind.INSTRUMENT_SYNC.value,
                         exchange_code=item.exchange_code,
-                    ):
+                    )
+                    stale_completed = (
+                        sync is not None
+                        and sync.status == IngestStatus.COMPLETED.value
+                        and sync.created_at < now - timedelta(hours=24)
+                    )
+                    if sync is None or stale_completed:
+                        # One row per exchange, refreshed at most daily: after
+                        # the first successful sync the old active-only guard
+                        # inserted a brand-new job on every 60s pass.
                         session.add(
                             IngestJob(
                                 user_id=owner.id,
@@ -229,6 +260,8 @@ async def ensure_watchlist_market_data(
                                 not_before=now,
                             )
                         )
+                        stats["sync_jobs"] += 1
+                    elif _revive(sync, now):
                         stats["sync_jobs"] += 1
                     continue
 

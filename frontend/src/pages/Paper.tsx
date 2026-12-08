@@ -39,7 +39,7 @@ export default function Paper() {
         method: "POST",
         body: jsonBody({
           name,
-          exchange_code: "binance",
+          exchange_code: "kraken",
           quote_asset: "USDT",
           initial_balance: balance,
           taker_fee_bps: 10,
