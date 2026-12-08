@@ -289,7 +289,13 @@ async def main() -> None:
                 last_bootstrap = now
                 try:
                     stats = await marketdata_bootstrap.ensure_watchlist_market_data(SessionFactory)
-                    if stats["sync_jobs"] or stats["datasets"] or stats["backfills"] or stats["tails"]:
+                    if (
+                        stats["owner_created"]
+                        or stats["sync_jobs"]
+                        or stats["datasets"]
+                        or stats["backfills"]
+                        or stats["tails"]
+                    ):
                         log.info("market-data bootstrap enqueued: %s", stats)
                 except Exception:
                     log.exception("market-data bootstrap failed")
