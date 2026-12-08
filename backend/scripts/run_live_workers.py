@@ -23,6 +23,39 @@ from app.core.config import get_settings
 from app.core.constants import LIVE_TRADING_SUPPORTED
 
 WORKERS = ("feed", "engine", "alert")
+BASE_WORKER_ENV = (
+    "CTS_ENV",
+    "CTS_LOG_LEVEL",
+    "CTS_DATABASE_URL",
+    "CTS_SECRET_KEY",
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+)
+
+
+def worker_environment(name: str, source: dict[str, str]) -> dict[str, str]:
+    """Pass only required runtime settings; Telegram credentials go to alert only."""
+    allowed = set(BASE_WORKER_ENV)
+    if name == "alert":
+        allowed.update(
+            {
+                "TELEGRAM_BOT_TOKEN",
+                "TELEGRAM_ADMIN_IDS",
+                "TELEGRAM_POLL_TIMEOUT_SECONDS",
+                "TELEGRAM_MONITOR_INTERVAL_SECONDS",
+                "TELEGRAM_LIVE_REFRESH_SECONDS",
+            }
+        )
+    env = {key: value for key, value in source.items() if key in allowed}
+    env["CTS_ROLE"] = name
+    return env
 
 
 def _secret_values() -> tuple[str, ...]:
@@ -116,8 +149,7 @@ async def run_workers(duration: int, config: BotConfig, secrets: tuple[str, ...]
 
     try:
         for name in WORKERS:
-            env = os.environ.copy()
-            env["CTS_ROLE"] = name
+            env = worker_environment(name, dict(os.environ))
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-m",
