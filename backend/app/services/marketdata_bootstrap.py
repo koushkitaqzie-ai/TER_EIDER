@@ -18,12 +18,14 @@ Only public GET endpoints are ever involved; no credentials are touched.
 """
 
 import hashlib
+import secrets
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.constants import TIMEFRAME_SECONDS, IngestKind, IngestStatus
+from app.core.security import hash_password
 from app.models.account import User
 from app.models.bot import WatchlistItem
 from app.models.feed import ExchangeInstrument, IngestJob
@@ -48,6 +50,33 @@ TARGET_TIMEFRAME = "1h"
 _SYNC_PRIORITY = 1
 _BACKFILL_PRIORITY = 10
 _TAIL_PRIORITY = 100
+
+# A worker-only deployment never runs `make seed`, so on a fresh database the
+# feed role creates the missing owner itself: datasets, wallets and the
+# Telegram reset flow all hang off the first active user. The password is a
+# thrown-away random string — nobody can web-login as this placeholder; a real
+# owner seeded later via `app.cli seed-owner` simply becomes a second user.
+_OWNER_EMAIL = "bot-owner@ter-eider.local"
+
+
+async def _ensure_owner(session: AsyncSession, stats: dict[str, int]) -> User:
+    owner = (
+        await session.execute(
+            select(User).where(User.is_active.is_(True)).order_by(User.created_at.asc()).limit(1)
+        )
+    ).scalar_one_or_none()
+    if owner is not None:
+        return owner
+    owner = User(
+        email=_OWNER_EMAIL,
+        password_hash=hash_password(secrets.token_urlsafe(32)),
+        role="owner",
+        is_active=True,
+    )
+    session.add(owner)
+    await session.flush()
+    stats["owner_created"] = 1
+    return owner
 
 
 async def _has_active_job(
@@ -145,17 +174,18 @@ async def ensure_watchlist_market_data(
 
     Safe to call as often as desired: every step checks before it writes.
     """
-    stats = {"items": 0, "sync_jobs": 0, "datasets": 0, "backfills": 0, "tails": 0}
+    stats = {
+        "owner_created": 0,
+        "items": 0,
+        "sync_jobs": 0,
+        "datasets": 0,
+        "backfills": 0,
+        "tails": 0,
+    }
     now = datetime.now(UTC)
     async with session_factory() as session:
         async with session.begin():
-            owner = (
-                await session.execute(
-                    select(User).where(User.is_active.is_(True)).order_by(User.created_at.asc()).limit(1)
-                )
-            ).scalar_one_or_none()
-            if owner is None:
-                return stats
+            owner = await _ensure_owner(session, stats)
 
             items = list(
                 (
