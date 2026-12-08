@@ -20,6 +20,10 @@ from app.models.portfolio import StrategyCalibration
 from app.services.exchange import registry
 from app.services.exchange.base import dedupe_in_batch, drop_unclosed
 
+# A job attempt is failed this many times (with exponential backoff) before it
+# is parked as FAILED. Shared with the feed worker's instrument-sync retry.
+MAX_JOB_ATTEMPTS = 5
+
 
 def _digest_rows(rows) -> str:
     digest = hashlib.sha256()
@@ -189,7 +193,40 @@ async def _finish(session_factory, job_id, status, error=None):
             job.claimed_by = None
             job.claimed_at = None
             job.finished_at = datetime.now(UTC)
+            if status in (
+                IngestStatus.COMPLETED,
+                IngestStatus.PAUSED,
+                IngestStatus.CANCELLED,
+            ):
+                # Progress, not failure: restart the retry budget so a job
+                # that ran fine for weeks is not parked FAILED on one blip.
+                job.attempts = 0
     return status
+
+
+async def _finish_failure(session_factory, job_id, error):
+    """Record one failed attempt: back off and retry, or park as FAILED.
+
+    Without this, a single transient HTTP error (429/5xx/transport, after the
+    client's own four retries) permanently killed a long backfill — and the
+    bootstrap one-shot guard would refuse to re-enqueue it, leaving the
+    dataset shallow forever. Mirrors the instrument-sync retry policy.
+    """
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        async with session.begin():
+            job = await session.get(IngestJob, job_id)
+            job.attempts += 1
+            job.last_error = (error or "")[:512] or None
+            job.claimed_by = None
+            job.claimed_at = None
+            job.finished_at = now
+            if job.attempts < MAX_JOB_ATTEMPTS:
+                job.status = IngestStatus.BACKING_OFF.value
+                job.not_before = now + timedelta(minutes=2 ** min(job.attempts, 5))
+                return IngestStatus.BACKING_OFF
+            job.status = IngestStatus.FAILED.value
+            return IngestStatus.FAILED
 
 
 async def run_job(session_factory, job_id: uuid.UUID):
@@ -207,7 +244,9 @@ async def run_job(session_factory, job_id: uuid.UUID):
 
     circuit = registry.breaker(exchange)
     if circuit.is_open:
-        return await _finish(session_factory, job_id, IngestStatus.BACKING_OFF, "circuit breaker open")
+        # Not a claimable-now state: without a future not_before the job would
+        # be re-claimed in a tight loop for the whole breaker cooldown.
+        return await _finish_failure(session_factory, job_id, "circuit breaker open")
     adapter = registry.get(exchange)
     step = TIMEFRAME_SECONDS[timeframe]
     status = IngestStatus.PAUSED
@@ -275,8 +314,11 @@ async def run_job(session_factory, job_id: uuid.UUID):
                 break
         circuit.record_success()
     except ExchangeResponseInvalid as exc:
+        # Malformed payload: retrying only stores garbage later (errors.py).
         status, error = IngestStatus.FAILED, exc.message
     except ExchangeUnavailable as exc:
+        # Transport/rate-limit/HTTP-level trouble is transient by nature —
+        # back off and retry instead of killing the job on its first batch.
         circuit.record_failure()
-        status, error = IngestStatus.FAILED, exc.message
+        return await _finish_failure(session_factory, job_id, exc.message)
     return await _finish(session_factory, job_id, status, error)

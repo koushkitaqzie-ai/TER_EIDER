@@ -177,7 +177,7 @@ async def reset_paper_wallet(
             user_id=owner.id,
             name=f"paper-wallet-{stamp}",
             environment=Environment.PAPER.value,
-            exchange_code="binance",
+            exchange_code="kraken",
             quote_asset="USDT",
             initial_balance=new_balance,
             taker_fee_bps=10,

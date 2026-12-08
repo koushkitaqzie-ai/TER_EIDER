@@ -7,7 +7,7 @@ export default function Feed() {
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [jobs, setJobs] = useState<IngestJob[]>([]);
   const [error, setError] = useState("");
-  const [exchange, setExchange] = useState("binance");
+  const [exchange, setExchange] = useState("kraken");
 
   async function refresh() {
     const [datasetRows, jobRows] = await Promise.all([
@@ -44,9 +44,9 @@ export default function Feed() {
             value={exchange}
             onChange={(event) => setExchange(event.target.value)}
           >
-            <option value="binance">Binance</option>
             <option value="kraken">Kraken</option>
             <option value="coinbase">Coinbase</option>
+            <option value="binance">Binance</option>
           </select>
         </label>
         <button onClick={sync}>افزودن Job همگام‌سازی</button>
