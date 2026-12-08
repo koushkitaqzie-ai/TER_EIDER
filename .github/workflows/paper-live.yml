@@ -1,0 +1,79 @@
+name: CTS PAPER live-data workers
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_paper_only:
+        description: "Type YES to start the public-feed + PAPER + Telegram workers"
+        required: true
+        type: choice
+        options:
+          - "NO"
+          - "YES"
+  schedule:
+    # GitHub schedules are best-effort (not a hard real-time 5-minute SLA).
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cts-paper-live
+  cancel-in-progress: false
+
+jobs:
+  paper-live:
+    if: >-
+      (github.event_name == 'schedule' && vars.CTS_PAPER_LIVE_ENABLED == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.confirm_paper_only == 'YES')
+    name: Public exchange data + PAPER + Telegram
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: paper-live
+    env:
+      CTS_ENV: production
+      CTS_LOG_LEVEL: INFO
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend runtime
+        working-directory: backend
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Validate secrets and PAPER-only safety lock
+        working-directory: backend
+        env:
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_IDS: ${{ secrets.TELEGRAM_ADMIN_IDS }}
+        run: python -m scripts.run_live_workers --preflight-only
+
+      - name: Apply safe, forward-only database migrations
+        working-directory: backend
+        env:
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+        run: python -m scripts.run_live_workers --migrate-only
+
+      - name: Run bounded persistent PAPER window
+        working-directory: backend
+        env:
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_IDS: ${{ secrets.TELEGRAM_ADMIN_IDS }}
+          TELEGRAM_POLL_TIMEOUT_SECONDS: "10"
+          TELEGRAM_MONITOR_INTERVAL_SECONDS: "5"
+          TELEGRAM_LIVE_REFRESH_SECONDS: "15"
+        run: python -m scripts.run_live_workers --seconds 150

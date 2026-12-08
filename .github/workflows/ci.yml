@@ -1,0 +1,113 @@
+name: CTS v4.2 CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  backend-and-bot:
+    name: Backend & Telegram Alert Worker (Postgres 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cts
+          POSTGRES_PASSWORD: cts_ci_password
+          POSTGRES_DB: cts
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cts -d cts"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
+    env:
+      CTS_ROLE: api
+      CTS_SECRET_KEY: ci-secret-key-that-is-longer-than-thirty-two-characters
+      CTS_DATABASE_URL: postgresql+psycopg://cts:cts_ci_password@127.0.0.1:5432/cts
+      CTS_TEST_DATABASE_URL: postgresql+psycopg://cts:cts_ci_password@127.0.0.1:5432/cts_test
+      CTS_SEED_EMAIL: ci-owner@example.invalid
+      CTS_SEED_PASSWORD: ci-owner-password-12345
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Create cts_test database
+        env:
+          PGPASSWORD: cts_ci_password
+        run: |
+          psql -h 127.0.0.1 -U cts -d cts -c "CREATE DATABASE cts_test;"
+
+      - name: Bytecode compilation check
+        working-directory: backend
+        run: python -m compileall -q app migrations tests scripts
+
+      - name: Ruff lint & format check
+        working-directory: backend
+        run: |
+          ruff check app tests migrations scripts
+          ruff format --check app tests migrations scripts
+
+      - name: Mypy strict typecheck
+        working-directory: backend
+        run: mypy app
+
+      - name: Alembic migrations & idempotent owner seed
+        working-directory: backend
+        run: |
+          alembic upgrade head
+          python -m app.cli seed-owner
+          python -m app.cli seed-owner
+
+      - name: Safety boundary assertions
+        working-directory: backend
+        run: |
+          python -c "from app.core.constants import LIVE_TRADING_SUPPORTED; assert LIVE_TRADING_SUPPORTED is False"
+          CTS_ROLE=feed python -m app.cli egress-check | grep '"arbitrary_host_denied_by_code": true'
+
+      - name: Pytest suite (3 consecutive runs)
+        working-directory: backend
+        env:
+          CTS_DATABASE_URL: postgresql+psycopg://cts:cts_ci_password@127.0.0.1:5432/cts_test
+        run: |
+          pytest -q
+          pytest -q
+          pytest -q
+
+  frontend:
+    name: Frontend Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install, typecheck & build
+        working-directory: frontend
+        run: |
+          npm install
+          npm run typecheck
+          npm run build
