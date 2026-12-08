@@ -41,7 +41,8 @@ accepts an `environment` field; the environment is a property of the account.
 
 A bounded, PAPER-only GitHub Actions workflow is provided in
 `.github/workflows/paper-live.yml`. It requires the `paper-live` environment,
-a persistent PostgreSQL database, and the secrets described in
+a persistent PostgreSQL database, the `CTS_PAPER_LIVE_ENABLED=true` environment
+variable to enable scheduled runs, and the secrets described in
 [`docs/PAPER_LIVE_RUNBOOK_FA.md`](docs/PAPER_LIVE_RUNBOOK_FA.md). GitHub-hosted
 runners are ephemeral and scheduled runs are best-effort, not a real-time service.
 The workflow never receives exchange API keys; it keeps
