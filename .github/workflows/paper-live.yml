@@ -23,7 +23,9 @@ concurrency:
 
 jobs:
   paper-live:
-    if: github.event_name == 'schedule' || inputs.confirm_paper_only == 'YES'
+    if: >-
+      (github.event_name == 'schedule' && vars.CTS_PAPER_LIVE_ENABLED == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.confirm_paper_only == 'YES')
     name: Public exchange data + PAPER + Telegram
     runs-on: ubuntu-latest
     timeout-minutes: 5
