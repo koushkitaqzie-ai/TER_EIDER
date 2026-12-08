@@ -8,8 +8,8 @@ This module self-heals that gap using public market data only:
 
 1. missing `ExchangeInstrument` -> enqueue one `instrument_sync` job per exchange;
 2. missing `MarketDataset` for an active watchlist symbol -> create a 1h dataset;
-3. history shallower than the scanner's warm-up -> enqueue a one-shot `backfill`
-   (~300 bars anchored before now). Datasets already linked to active
+3. history shallower than the two-year target -> enqueue a one-shot `backfill`
+   (~2 years anchored before now, one-shot). Datasets already linked to active
    `PaperPlanLeg`s get the same treatment so the engine is not starved either;
 4. no live `tail` job -> enqueue one. The feed worker re-queues a completed
    `tail` at the next bar close, so the series keeps growing on its own.
@@ -40,8 +40,9 @@ ACTIVE_JOB_STATUSES = (
 # The scanner reads the newest 120 candles and the hungriest probe warms up on
 # 56 bars; anything at or above REQUIRED_BARS satisfies every horizon.
 REQUIRED_BARS = 120
-# ~12 days of 1h history — comfortably above REQUIRED_BARS and one HTTP batch.
-BACKFILL_BARS = 300
+# Initial depth: two years of 1h candles (365 * 2 * 24), downloaded once per
+# dataset and then kept growing by the self-requeueing tail job.
+BACKFILL_BARS = 365 * 2 * 24
 TARGET_TIMEFRAME = "1h"
 
 _SYNC_PRIORITY = 1
@@ -67,10 +68,18 @@ async def _has_active_job(
     return (await session.execute(stmt.limit(1))).first() is not None
 
 
-async def _has_any_backfill(session: AsyncSession, dataset_id) -> bool:
+async def _has_deep_backfill(session: AsyncSession, dataset_id, deep_start) -> bool:
+    """True when a backfill already reaches back to `deep_start` (or deeper).
+
+    A shallower historical attempt (e.g. the early 300-bar bootstrap) does not
+    count, so deploying a bigger depth upgrades existing datasets exactly once;
+    the fixed `range_start` only gets deeper relative to "now - 2 years", so
+    this can never re-trigger in a loop.
+    """
     stmt = select(IngestJob.id).where(
         IngestJob.kind == IngestKind.BACKFILL.value,
         IngestJob.dataset_id == dataset_id,
+        IngestJob.range_start <= deep_start,
     )
     return (await session.execute(stmt.limit(1))).first() is not None
 
@@ -88,8 +97,10 @@ async def _ensure_series_jobs(
     if step is None:
         return
 
-    if (dataset.row_count or 0) < REQUIRED_BARS and not await _has_any_backfill(session, dataset.id):
-        start = now - timedelta(seconds=step * BACKFILL_BARS)
+    deep_start = now - timedelta(seconds=step * BACKFILL_BARS)
+    if (dataset.row_count or 0) < BACKFILL_BARS and not await _has_deep_backfill(
+        session, dataset.id, deep_start
+    ):
         session.add(
             IngestJob(
                 user_id=user_id,
@@ -99,10 +110,12 @@ async def _ensure_series_jobs(
                 dataset_id=dataset.id,
                 status=IngestStatus.PENDING.value,
                 priority=_BACKFILL_PRIORITY,
-                range_start=start,
+                range_start=deep_start,
                 range_end=None,
-                cursor_ts=start,
-                max_batches_per_run=40,
+                cursor_ts=deep_start,
+                # Two years at 500-1000 bars/request is ~18-36 batches; 60 lets
+                # a single claim finish the whole history in one pass.
+                max_batches_per_run=60,
                 not_before=now,
             )
         )
