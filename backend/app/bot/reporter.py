@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.formatting import (
@@ -34,10 +34,13 @@ from app.core.constants import (
     DatasetStatus,
     Environment,
     Horizon,
+    IngestKind,
     OrderSide,
 )
 from app.core.decimals import HUNDRED, ZERO
-from app.models.feed import LiveQuote
+from app.models.account import User
+from app.models.bot import WatchlistItem
+from app.models.feed import ExchangeInstrument, IngestJob, LiveQuote
 from app.models.live import AccountEquityMark, PaperPlan, PaperPlanLeg, PlanCycle
 from app.models.market import MarketCandle, MarketDataset
 from app.models.simulation import (
@@ -68,6 +71,10 @@ class WatchlistScanRow:
     last_price: Decimal | None
     tick_size: Decimal | None
     horizons: list[HorizonEvaluation]
+    # Data-pipeline breadcrumb shown next to insufficient_history warnings so
+    # the Telegram report itself reveals what is missing (the Actions logs
+    # cannot be read from outside).
+    pipeline_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +151,63 @@ async def _leg_metadata_map(
     for sym, strat, hor in rows:
         mapping.setdefault(sym, (strat, hor))
     return mapping
+
+
+async def _pipeline_diag(session: AsyncSession, item: WatchlistItem, dataset: MarketDataset | None) -> str:
+    """Compact data-pipeline breadcrumb: owner / instrument / dataset / job.
+
+    The Actions run logs are unreachable from outside, so when a symbol
+    cannot be scanned the report itself must say which link is broken —
+    including the ingest job's status, attempts and last error.
+    """
+    owners = (
+        await session.execute(select(func.count()).select_from(User).where(User.is_active.is_(True)))
+    ).scalar_one()
+    instruments = (
+        await session.execute(
+            select(func.count())
+            .select_from(ExchangeInstrument)
+            .where(
+                ExchangeInstrument.exchange_code == item.exchange_code,
+                ExchangeInstrument.symbol_internal == item.symbol,
+            )
+        )
+    ).scalar_one()
+    parts = [f"owner={owners}", f"inst={instruments}"]
+    if dataset is None:
+        sync = (
+            await session.execute(
+                select(IngestJob)
+                .where(
+                    IngestJob.kind == IngestKind.INSTRUMENT_SYNC.value,
+                    IngestJob.exchange_code == item.exchange_code,
+                )
+                .order_by(IngestJob.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if sync is None:
+            parts.append("sync=none")
+        else:
+            err = f":{sync.last_error[:60]}" if sync.last_error else ""
+            parts.append(f"sync={sync.status}:a{sync.attempts}{err}")
+        return ",".join(parts)
+
+    parts.append(f"rows={dataset.row_count or 0}")
+    job = (
+        await session.execute(
+            select(IngestJob)
+            .where(IngestJob.dataset_id == dataset.id)
+            .order_by(IngestJob.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if job is None:
+        parts.append("job=none")
+    else:
+        err = f":{job.last_error[:60]}" if job.last_error else ""
+        parts.append(f"job={job.kind}:{job.status}:a{job.attempts}{err}")
+    return ",".join(parts)
 
 
 async def scan_watchlist(
@@ -232,7 +296,10 @@ async def scan_watchlist(
                 quote_is_stale = True
 
         horizons_out: list[HorizonEvaluation] = []
+        pipeline_note: str | None = None
         if dataset is None:
+            if not symbol_reject_reason:
+                pipeline_note = await _pipeline_diag(session, item, None)
             for h_key, (s_code, _) in HORIZON_PROBES.items():
                 horizons_out.append(
                     HorizonEvaluation(
@@ -249,6 +316,7 @@ async def scan_watchlist(
                     last_price=last_price,
                     tick_size=Decimal("0.01"),
                     horizons=horizons_out,
+                    pipeline_note=pipeline_note,
                 )
             )
             continue
@@ -312,6 +380,8 @@ async def scan_watchlist(
             s_code, s_params = HORIZON_PROBES[h_key]
             strat = strategies.build(s_code, "1.0.0", s_params)
             if len(bars) < strat.warmup():
+                if pipeline_note is None:
+                    pipeline_note = await _pipeline_diag(session, item, dataset)
                 horizons_out.append(
                     HorizonEvaluation(
                         horizon=h_key,
@@ -409,6 +479,7 @@ async def scan_watchlist(
                 last_price=last_price,
                 tick_size=Decimal("0.01"),
                 horizons=horizons_out,
+                pipeline_note=pipeline_note,
             )
         )
 
@@ -430,7 +501,10 @@ def render_5m_scan_report(
             reasons = {h.reason for h in r.horizons if h.reason}
             if reasons:
                 first_r = sorted(reasons)[0]
-                rejected_notes.append(f"{esc(r.symbol)}: {reason_label(first_r)}")
+                note = f"{esc(r.symbol)}: {reason_label(first_r)}"
+                if r.pipeline_note:
+                    note += f" [{esc(r.pipeline_note)}]"
+                rejected_notes.append(note)
         extra = ""
         if rejected_notes:
             extra = "\n⚠️ محدودیت‌ها: " + " | ".join(rejected_notes[:3])
