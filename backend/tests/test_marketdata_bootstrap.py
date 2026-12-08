@@ -35,20 +35,25 @@ async def _seed_owner_and_watchlist(test_engine):
     return factory
 
 
-async def test_bootstrap_without_owner_is_a_noop(test_engine) -> None:
+async def test_bootstrap_creates_missing_owner(test_engine) -> None:
     factory = _factory(test_engine)
 
     stats = await marketdata_bootstrap.ensure_watchlist_market_data(factory)
 
-    assert stats == {
-        "items": 0,
-        "sync_jobs": 0,
-        "datasets": 0,
-        "backfills": 0,
-        "tails": 0,
-    }
+    # A worker-only deployment never runs `make seed`: the feed role has to
+    # create the owner itself or wallets/datasets can never come to life.
+    assert stats["owner_created"] == 1
+    assert stats["items"] == 0  # no watchlist yet either
+    assert stats["sync_jobs"] == 0
     async with factory() as session:
+        owner = (await session.execute(select(User))).scalar_one()
+        assert owner.role == "owner"
+        assert owner.is_active is True
+        assert owner.email == marketdata_bootstrap._OWNER_EMAIL
         assert (await session.execute(select(IngestJob))).first() is None
+
+    again = await marketdata_bootstrap.ensure_watchlist_market_data(factory)
+    assert again["owner_created"] == 0  # idempotent
 
 
 async def test_bootstrap_enqueues_a_single_instrument_sync(test_engine) -> None:
