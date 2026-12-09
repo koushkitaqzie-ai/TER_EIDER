@@ -59,7 +59,12 @@ async def decisions_at_bar(session, plan, policy, bar_ts: datetime):
         closes = [bar.close for bar in bars]
         regime = RegimeDetector().replay(closes[-REGIME_LOOKBACK_BARS:]).regime.value
         calibration = await portfolio_service.latest_calibration(
-            session, plan.user_id, leg.symbol, strategy.code, strategy.version
+            session,
+            plan.user_id,
+            leg.symbol,
+            strategy.code,
+            strategy.version,
+            leg.params,
         )
         candidate = scoring.Candidate(
             symbol=leg.symbol,

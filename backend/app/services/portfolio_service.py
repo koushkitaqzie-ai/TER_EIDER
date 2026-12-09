@@ -35,21 +35,35 @@ def calibration_too_old(
 
 
 async def latest_calibration(
-    session, user_id, symbol: str, strategy_code: str, strategy_version: str
+    session,
+    user_id,
+    symbol: str,
+    strategy_code: str,
+    strategy_version: str,
+    params: dict | None = None,
 ) -> StrategyCalibration | None:
-    return (
-        await session.execute(
-            select(StrategyCalibration)
-            .where(
-                StrategyCalibration.user_id == user_id,
-                StrategyCalibration.symbol == symbol,
-                StrategyCalibration.strategy_code == strategy_code,
-                StrategyCalibration.strategy_version == strategy_version,
-            )
-            .order_by(StrategyCalibration.created_at.desc())
-            .limit(1)
+    """Latest calibration row for a leg.
+
+    `params` matches the JSONB column exactly when given: the scorer prices
+    the edge from `avg_trade_return_pct`, so a row calibrated with different
+    parameters (e.g. mean_reversion under the ultra plan vs the short plan)
+    must not be served to this leg. Callers that pass no params keep the
+    historical (params-agnostic) lookup.
+    """
+    stmt = (
+        select(StrategyCalibration)
+        .where(
+            StrategyCalibration.user_id == user_id,
+            StrategyCalibration.symbol == symbol,
+            StrategyCalibration.strategy_code == strategy_code,
+            StrategyCalibration.strategy_version == strategy_version,
         )
-    ).scalar_one_or_none()
+        .order_by(StrategyCalibration.created_at.desc())
+        .limit(1)
+    )
+    if params is not None:
+        stmt = stmt.where(StrategyCalibration.params == params)
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 def validate_horizon_shares(policy: PortfolioPolicy) -> None:

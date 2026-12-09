@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import signal
+import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import select, text
@@ -9,13 +10,21 @@ from sqlalchemy import select, text
 from app.core.constants import PlanStatus
 from app.core.errors import CycleBusy, DomainError
 from app.db.session import SessionFactory, engine
-from app.models.live import PaperPlan
+from app.models.live import PaperPlan, PaperPlanLeg, PlanCycle
+from app.models.market import MarketDataset
 from app.services import live_loop
 
 log = logging.getLogger("cts.engine")
 ADVISORY_LOCK_KEY = 7_340_001
 GRACE_SECONDS = 20
 IDLE_SECONDS = 5
+# The feed re-queues tails on a 60 s bootstrap tick and Kraken publishes a
+# closed candle a few seconds after the hour, so the just-closed bar lands
+# roughly 60-90 s after HH:00. Wait for it instead of racing it: in the
+# 48 h before this wait, 746 of 747 cycles observed `bar_not_ingested` and
+# the robot never placed a single order.
+FRESH_BAR_TIMEOUT_SECONDS = 240.0
+FRESH_BAR_POLL_SECONDS = 10.0
 _stop = asyncio.Event()
 
 
@@ -45,6 +54,72 @@ async def _release_advisory_lock(connection) -> None:
     )
 
 
+async def _wait_for_fresh_bars(
+    plan_id: uuid.UUID,
+    now: datetime,
+    *,
+    max_wait_seconds: float = FRESH_BAR_TIMEOUT_SECONDS,
+    poll: float = FRESH_BAR_POLL_SECONDS,
+) -> None:
+    """Hold the hourly cycle until every leg dataset carries the bar it
+    will process (or until `timeout` forces an honest skip).
+
+    Runs OUTSIDE any transaction: it must not hold the plan row lock while
+    it sleeps. A cycle already completed for this bar returns immediately,
+    so the ~80 s engine tick stays cheap once the hour has been served.
+    """
+    async with SessionFactory() as session:
+        plan = await session.get(PaperPlan, plan_id)
+        if plan is None:
+            return
+        bar_ts = live_loop.last_closed_bar_ts(plan.timeframe, now)
+        dataset_ids = list(
+            (
+                await session.execute(
+                    select(PaperPlanLeg.dataset_id).where(PaperPlanLeg.plan_id == plan_id).distinct()
+                )
+            ).scalars()
+        )
+    if not dataset_ids:
+        return
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max_wait_seconds
+    while True:
+        async with SessionFactory() as session:
+            completed = (
+                await session.execute(
+                    select(PlanCycle.id)
+                    .where(
+                        PlanCycle.plan_id == plan_id,
+                        PlanCycle.bar_ts == bar_ts,
+                        PlanCycle.status == "completed",
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if completed is not None:
+                return
+            last_values = list(
+                (
+                    await session.execute(
+                        select(MarketDataset.last_ts).where(MarketDataset.id.in_(dataset_ids))
+                    )
+                ).scalars()
+            )
+        if last_values and all(ts is not None and ts >= bar_ts for ts in last_values):
+            return
+        if loop.time() >= deadline:
+            log.warning(
+                "plan %s: bar %s not ingested after %.0fs; running the cycle anyway",
+                plan_id,
+                bar_ts,
+                max_wait_seconds,
+            )
+            return
+        await asyncio.sleep(poll)
+
+
 async def _run_due_plans() -> int:
     processed = 0
     async with SessionFactory() as session:
@@ -62,6 +137,7 @@ async def _run_due_plans() -> int:
         if _stop.is_set():
             break
         try:
+            await _wait_for_fresh_bars(plan_id, datetime.now(UTC))
             async with SessionFactory() as session:
                 async with session.begin():
                     plan = await session.get(
