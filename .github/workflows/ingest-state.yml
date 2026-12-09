@@ -1,0 +1,52 @@
+name: Ingest state report
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  report:
+    name: Read-only ingest/backfill state diagnostics
+    environment: paper-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend runtime
+        run: pip install -r backend/requirements.txt
+
+      - name: Collect ingest state
+        env:
+          CTS_ENV: production
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+        run: |
+          cd backend
+          python -m scripts.report_ingest_state --out /tmp/ingest_state.md
+
+      - name: Publish report as issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f /tmp/ingest_state.md ]; then
+            echo "# Ingest state report" > /tmp/ingest_state.md
+            echo "" >> /tmp/ingest_state.md
+            echo "Step \`Collect ingest state\` produced no report file - check the Actions run." >> /tmp/ingest_state.md
+          fi
+          NUM=$(gh issue list --state all --search "Ingest state in:title" --json number -q '.[0].number' | head -1)
+          if [ -n "$NUM" ]; then
+            gh issue edit "$NUM" --body-file /tmp/ingest_state.md
+          else
+            gh issue create --title "Ingest state report" --body-file /tmp/ingest_state.md
+          fi
