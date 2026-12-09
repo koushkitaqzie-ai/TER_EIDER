@@ -139,6 +139,8 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
     # Average entry price per open long (derived from fills) — used by the
     # plan's hard stop-loss below. Skipped entirely while flat.
     avg_entries = await positions.open_avg_entries(session, account.id) if held else {}
+    # Entry-fill timestamps bound the trailing-stop high-water window.
+    entry_ts_by_symbol = await positions.open_entry_ts(session, account.id) if held else {}
     # Latest hard-stop bar per symbol, for the re-entry cooldown below.
     recent_stops: dict[str, datetime] = {}
     stop_records = (
@@ -222,26 +224,65 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
         closes = [bar.close for bar in bars]
         regime = RegimeDetector().replay(closes[-REGIME_LOOKBACK_BARS:]).regime.value
         in_position = leg.symbol.split("/")[0] in held
-        if in_position and plan.stop_loss_pct > ZERO:
-            avg_entry = avg_entries.get(leg.symbol)
-            if avg_entry is not None and positions.stop_hit(bars[-1].close, avg_entry, plan.stop_loss_pct):
-                # Hard stop breached: force the exit regardless of the
-                # strategy signal. The plan's stop_loss_pct was already
-                # priced into scoring as stop_distance_bps — this pulls
-                # the trigger that scoring assumed existed.
+        avg_entry = avg_entries.get(leg.symbol) if in_position else None
+        if in_position and avg_entry is not None:
+            close = bars[-1].close
+            if plan.stop_loss_pct > ZERO:
+                # High-water close since this position's entry fill; only
+                # post-entry closes may ratchet a trailing stop (freqtrade
+                # concept: stop trails the peak once armed).
+                entry_ts = entry_ts_by_symbol.get(leg.symbol)
+                price_peak = max(
+                    (b.close for b in bars if entry_ts is None or b.ts >= entry_ts),
+                    default=avg_entry,
+                )
+                price_peak = max(price_peak, avg_entry)
+                trailing_on = positions.param_bool(leg.params, "trailing_stop")
+                activation = positions.param_pct(leg.params, "trailing_activation_pct")
+                armed = trailing_on and price_peak >= avg_entry * (Decimal("1") + activation / Decimal("100"))
+                if positions.stop_hit(
+                    close, avg_entry, plan.stop_loss_pct, peak=price_peak, trailing_active=armed
+                ):
+                    # Hard stop breached: force the exit regardless of the
+                    # strategy signal. The plan's stop_loss_pct was already
+                    # priced into scoring as stop_distance_bps — this pulls
+                    # the trigger that scoring assumed existed.
+                    counts["signals"] += 1
+                    exits.append(leg)
+                    _record(
+                        session,
+                        plan,
+                        "stop_loss",
+                        "triggered",
+                        None,
+                        {
+                            "symbol": leg.symbol,
+                            "close": str(close),
+                            "avg_entry": str(avg_entry),
+                            "stop_loss_pct": str(plan.stop_loss_pct),
+                            "peak": str(price_peak),
+                            "trailing_armed": armed,
+                            "bar_ts": bar_ts.isoformat(),
+                        },
+                    )
+                    continue
+            take_profit = positions.param_pct(leg.params, "take_profit_pct")
+            if positions.take_profit_hit(close, avg_entry, take_profit):
+                # Fixed take-profit reached: lock the winner regardless of
+                # the strategy signal (freqtrade minimal_roi concept).
                 counts["signals"] += 1
                 exits.append(leg)
                 _record(
                     session,
                     plan,
-                    "stop_loss",
+                    "take_profit",
                     "triggered",
                     None,
                     {
                         "symbol": leg.symbol,
-                        "close": str(bars[-1].close),
+                        "close": str(close),
                         "avg_entry": str(avg_entry),
-                        "stop_loss_pct": str(plan.stop_loss_pct),
+                        "take_profit_pct": str(take_profit),
                         "bar_ts": bar_ts.isoformat(),
                     },
                 )

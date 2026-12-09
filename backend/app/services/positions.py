@@ -12,7 +12,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import OrderSide
@@ -66,15 +66,95 @@ async def open_avg_entries(session: AsyncSession, account_id: UUID) -> dict[str,
     return average_entries(rows)
 
 
-def stop_hit(close: Decimal, avg_entry: Decimal, stop_loss_pct: Decimal) -> bool:
+def stop_level(
+    avg_entry: Decimal,
+    stop_loss_pct: Decimal,
+    peak: Decimal | None = None,
+    trailing_active: bool = False,
+) -> Decimal | None:
+    """Hard-stop price level below the average entry.
+
+    Base level is entry-based (`avg_entry * (1 - stop_loss_pct/100)`).
+    When `trailing_active` (freqtrade-style trailing: armed and a `peak`
+    high-water close is known), the level ratchets up to the same stop
+    distance below the peak — never below the base level, never down.
+    `None` disables the stop (same contract as before).
+    """
+    if avg_entry <= ZERO or stop_loss_pct <= ZERO:
+        return None
+    base = avg_entry * (Decimal("1") - stop_loss_pct / Decimal("100"))
+    if trailing_active and peak is not None and peak > avg_entry:
+        trail = peak * (Decimal("1") - stop_loss_pct / Decimal("100"))
+        return max(base, trail)
+    return base
+
+
+async def open_entry_ts(session: AsyncSession, account_id: UUID) -> dict[str, datetime]:
+    """Timestamp of the latest BUY fill per symbol (open longs' entry bar).
+
+    Used to bound the trailing-stop high-water window: only closes at or
+    after the entry fill may ratchet the peak.
+    """
+    stmt = (
+        select(Instrument.symbol, func.max(Fill.filled_at))
+        .join(Order, Order.id == Fill.order_id)
+        .join(Instrument, Instrument.id == Order.instrument_id)
+        .where(Order.account_id == account_id, Order.side == OrderSide.BUY.value)
+        .group_by(Instrument.symbol)
+    )
+    return {symbol: ts for symbol, ts in (await session.execute(stmt)).all() if ts is not None}
+
+
+def stop_hit(
+    close: Decimal,
+    avg_entry: Decimal,
+    stop_loss_pct: Decimal,
+    peak: Decimal | None = None,
+    trailing_active: bool = False,
+) -> bool:
     """True when `close` has breached the hard stop below the average entry.
 
     `stop_loss_pct` is a percent (e.g. `3` for 3%). Close-based, matching
-    the fill model used everywhere else in the paper stack.
+    the fill model used everywhere else in the paper stack. With
+    `trailing_active` the level is the ratcheted peak-based one.
     """
-    if avg_entry <= ZERO or stop_loss_pct <= ZERO:
+    level = stop_level(avg_entry, stop_loss_pct, peak=peak, trailing_active=trailing_active)
+    return level is not None and close <= level
+
+
+def take_profit_hit(close: Decimal, avg_entry: Decimal, take_profit_pct: Decimal) -> bool:
+    """True when `close` has reached the fixed take-profit above entry.
+
+    `take_profit_pct` is a percent (e.g. `4` for +4%). Values <= 0 disable
+    the check (returns False), mirroring the stop's zero-disables rule.
+    """
+    if avg_entry <= ZERO or take_profit_pct <= ZERO:
         return False
-    return close <= avg_entry * (Decimal("1") - stop_loss_pct / Decimal("100"))
+    return close >= avg_entry * (Decimal("1") + take_profit_pct / Decimal("100"))
+
+
+def param_pct(params: dict, key: str) -> Decimal:
+    """Percent-valued leg param as Decimal; absent/garbage/<=0 -> ZERO (off)."""
+    raw = params.get(key)
+    if raw is None or isinstance(raw, bool):
+        return ZERO
+    try:
+        value = Decimal(str(raw))
+    except Exception:
+        return ZERO
+    return value if value > ZERO else ZERO
+
+
+def param_bool(params: dict, key: str) -> bool:
+    """Truthy leg param: True, or the strings \"true\"/\"yes\"/\"1\" (case-insensitive)."""
+    raw = params.get(key)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"true", "yes", "1"}
+    return False
 
 
 def cooldown_active(
