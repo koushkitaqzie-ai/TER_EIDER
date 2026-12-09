@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.constants import TIMEFRAME_SECONDS, IngestKind, IngestStatus
-from app.models.feed import IngestJob
+from app.models.feed import IngestBatch, IngestJob
 from app.models.market import MarketCandle, MarketDataset
 from app.services.marketdata_bootstrap import BACKFILL_BARS
 
@@ -67,7 +68,7 @@ def _job_verdict(
     return ""
 
 
-async def _collect() -> tuple[list[dict], list[dict]]:
+async def _collect() -> tuple[list[dict], list[dict], list[dict]]:
     database_url = os.environ.get("CTS_DATABASE_URL", "")
     if not database_url:
         raise RuntimeError("CTS_DATABASE_URL is required")
@@ -124,6 +125,7 @@ async def _collect() -> tuple[list[dict], list[dict]]:
                     is_deep = job.range_start <= deep_start + DEEP_SLACK
             jobs.append(
                 {
+                    "id": str(job.id),
                     "dataset_id": str(job.dataset_id) if job.dataset_id else "",
                     "kind": job.kind,
                     "status": job.status,
@@ -135,15 +137,43 @@ async def _collect() -> tuple[list[dict], list[dict]]:
                     "candles_written": job.candles_written,
                     "last_error": job.last_error,
                     "claimed_at": job.claimed_at,
+                    "started_at": job.started_at,
                     "created_at": job.created_at,
                     "is_deep": is_deep,
                 }
             )
+
+        deep_ids = [j["id"] for j in jobs if j["is_deep"]]
+        batches: list[dict] = []
+        if deep_ids:
+            batch_rows = (
+                await session.execute(
+                    select(IngestBatch)
+                    .where(IngestBatch.job_id.in_([uuid.UUID(i) for i in deep_ids]))
+                    .order_by(IngestBatch.created_at.desc())
+                    .limit(60)
+                )
+            ).scalars()
+            for b in batch_rows:
+                batches.append(
+                    {
+                        "dataset_id": str(b.dataset_id),
+                        "requested_from": b.requested_from,
+                        "requested_to": b.requested_to,
+                        "received": b.received,
+                        "stored": b.stored,
+                        "duplicates": b.duplicates,
+                        "conflicts": b.conflicts,
+                        "first_ts": b.first_ts,
+                        "last_ts": b.last_ts,
+                        "created_at": b.created_at,
+                    }
+                )
     await engine.dispose()
-    return datasets, jobs
+    return datasets, jobs, batches
 
 
-def render(datasets: list[dict], jobs: list[dict]) -> str:
+def render(datasets: list[dict], jobs: list[dict], batches: list[dict] | None = None) -> str:
     now = datetime.now(UTC)
     lines = [
         "# Ingest state report",
@@ -178,6 +208,22 @@ def render(datasets: list[dict], jobs: list[dict]) -> str:
             f"| {j['range_start'] or '-'} | {j['cursor_ts'] or '-'} "
             f"| {j['batches_done']} | {j['candles_written']} | {err} |"
         )
+
+    if batches:
+        lines += [
+            "",
+            "## Deep-backfill batches (latest 60)",
+            "",
+            "| symbol | requested_from | requested_to | recv | stored | dup | confl | first_ts | last_ts |",
+            "|---|---|---|---:|---:|---:|---:|---|---|",
+        ]
+        for b in batches:
+            symbol = symbol_of.get(b["dataset_id"], "?")
+            lines.append(
+                f"| {symbol} | {b['requested_from'] or '-'} | {b['requested_to'] or '-'} "
+                f"| {b['received']} | {b['stored']} | {b['duplicates']} | {b['conflicts']} "
+                f"| {b['first_ts'] or '-'} | {b['last_ts'] or '-'} |"
+            )
 
     lines += ["", "## Verdicts", ""]
     findings = 0
@@ -218,8 +264,8 @@ def render(datasets: list[dict], jobs: list[dict]) -> str:
 
 
 async def _run(out_path: Path) -> int:
-    datasets, jobs = await _collect()
-    out_path.write_text(render(datasets, jobs), encoding="utf-8")
+    datasets, jobs, batches = await _collect()
+    out_path.write_text(render(datasets, jobs, batches), encoding="utf-8")
     return 0
 
 
