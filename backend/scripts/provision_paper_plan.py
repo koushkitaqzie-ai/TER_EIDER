@@ -154,7 +154,7 @@ async def provision(session) -> list[str]:
         dataset = (
             await session.execute(
                 select(MarketDataset)
-                .where(MarketDataset.symbol == symbol)
+                .where(MarketDataset.symbol == symbol, MarketDataset.timeframe == PLAN_TIMEFRAME)
                 .order_by(MarketDataset.last_ts.desc().nullslast(), MarketDataset.updated_at.desc())
                 .limit(1)
             )

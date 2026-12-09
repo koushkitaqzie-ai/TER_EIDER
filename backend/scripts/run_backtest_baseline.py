@@ -128,7 +128,7 @@ async def _latest_dataset(session, symbol: str) -> MarketDataset | None:
     return (
         await session.execute(
             select(MarketDataset)
-            .where(MarketDataset.symbol == symbol)
+            .where(MarketDataset.symbol == symbol, MarketDataset.timeframe == "1h")
             .order_by(MarketDataset.last_ts.desc().nullslast(), MarketDataset.updated_at.desc())
             .limit(1)
         )

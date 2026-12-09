@@ -273,7 +273,7 @@ async def scan_watchlist(
         dataset = (
             await session.execute(
                 select(MarketDataset)
-                .where(MarketDataset.symbol == item.symbol)
+                .where(MarketDataset.symbol == item.symbol, MarketDataset.timeframe == "1h")
                 .order_by(MarketDataset.last_ts.desc().nullslast(), MarketDataset.updated_at.desc())
                 .limit(1)
             )
