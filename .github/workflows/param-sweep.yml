@@ -1,0 +1,56 @@
+name: Param sweep
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: cts-param-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: Hyperopt-style sweep over horizon strategies
+    environment: paper-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend runtime
+        run: pip install -r backend/requirements.txt
+
+      - name: Run parameter sweep
+        env:
+          CTS_ENV: production
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+        run: |
+          cd backend
+          python -m scripts.run_param_sweep --out /tmp/param_sweep.md
+
+      - name: Publish sweep report
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f /tmp/param_sweep.md ]; then
+            echo "# Param sweep report" > /tmp/param_sweep.md
+            echo "" >> /tmp/param_sweep.md
+            echo "Step \`Run parameter sweep\` produced no report file - check the Actions run." >> /tmp/param_sweep.md
+          fi
+          NUM=$(gh issue list --state all --search "Param sweep report in:title" --json number -q '.[0].number' | head -1)
+          if [ -n "$NUM" ]; then
+            gh issue edit "$NUM" --body-file /tmp/param_sweep.md
+          else
+            gh issue create --title "Param sweep report" --body-file /tmp/param_sweep.md
+          fi
