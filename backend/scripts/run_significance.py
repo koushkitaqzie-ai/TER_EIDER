@@ -172,8 +172,7 @@ async def _run(args: argparse.Namespace, out_path: Path) -> int:
                 .all()
             )
             raise RuntimeError(
-                f"no 1h dataset for {args.symbol!r} — available: "
-                f"{', '.join(symbols_with_data) or 'none'}"
+                f"no 1h dataset for {args.symbol!r} — available: {', '.join(symbols_with_data) or 'none'}"
             )
         bars = await load_bars(session, dataset.id)
 
