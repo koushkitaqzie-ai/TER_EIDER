@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from app.core.decimals import BPS, HUNDRED, ZERO, quantize_down, to_str
+from app.services import positions
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,16 @@ class BacktestConfig:
     # the next signal). Counters the stop-then-immediately-re-enter churn
     # that a persistent signal condition would otherwise cause.
     stop_cooldown_bars: int = 0
+    # Freqtrade-style trailing stop (concept only): once armed, the hard
+    # stop ratchets to stop_loss_pct below the highest close since entry.
+    # Activation: unrealized peak gain must reach trailing_activation_pct
+    # (None = 0 -> trail from the first bar). False keeps the fixed
+    # entry-based stop (live default today).
+    trailing_stop: bool = False
+    trailing_activation_pct: Decimal | None = None
+    # Fixed take-profit: force an exit at the first close at or above
+    # entry * (1 + take_profit_pct/100). None disables it.
+    take_profit_pct: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +187,7 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
     entry_index = 0
     entered_at: datetime | None = None
     no_entry_before = 0  # bar index gate set by a hard-stop cooldown
+    price_peak = ZERO  # highest close since entry (trailing-stop high-water)
     trades: list[Trade] = []
     peak = cash
     max_drawdown = ZERO
@@ -187,15 +199,28 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
         bar = window.current
         signal = strategy.decide(window, quantity > ZERO)
 
-        stop_level = (
-            entry_price * (Decimal("1") - config.stop_loss_pct / HUNDRED)
-            if quantity > ZERO and config.stop_loss_pct is not None
-            else None
-        )
+        stop_level = None
+        tp_level = None
+        if quantity > ZERO:
+            price_peak = max(price_peak, bar.close)
+            if config.stop_loss_pct is not None:
+                activation = config.trailing_activation_pct or ZERO
+                armed = config.trailing_stop and price_peak >= entry_price * (
+                    Decimal("1") + activation / HUNDRED
+                )
+                stop_level = positions.stop_level(
+                    entry_price,
+                    config.stop_loss_pct,
+                    peak=price_peak,
+                    trailing_active=armed,
+                )
+            if config.take_profit_pct is not None and config.take_profit_pct > ZERO:
+                tp_level = entry_price * (Decimal("1") + config.take_profit_pct / HUNDRED)
 
         if stop_level is not None and bar.close <= stop_level:
             # Hard stop: close-based exit at the first bar that breaches
-            # the entry-price stop, regardless of what the strategy says.
+            # the stop level (entry-based, or peak-based once trailing is
+            # armed), regardless of what the strategy says.
             cash, stop_trade = _close_position(
                 cash=cash,
                 quantity=quantity,
@@ -211,6 +236,24 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
             quantity = ZERO
             no_entry_before = window.index + config.stop_cooldown_bars
 
+        elif tp_level is not None and bar.close >= tp_level:
+            # Fixed take-profit: lock the winner at the configured gain
+            # (freqtrade minimal_roi concept). No re-entry cooldown - the
+            # stop cooldown exists to break stop->re-enter churn only.
+            cash, tp_trade = _close_position(
+                cash=cash,
+                quantity=quantity,
+                entry_price=entry_price,
+                entry_fee=entry_fee,
+                entered_at=entered_at,
+                exited_at=bar.ts,
+                exit_price=_sell_price(bar.close, config.slippage_bps),
+                fee_bps=config.fee_bps,
+                bars_held=window.index - entry_index,
+            )
+            trades.append(tp_trade)
+            quantity = ZERO
+
         elif signal is Signal.ENTER_LONG and quantity == ZERO and window.index >= no_entry_before:
             price = _buy_price(bar.close, config.slippage_bps)
             budget = cash * config.allocation_pct / HUNDRED
@@ -222,6 +265,7 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
                 cash -= gross + fee
                 entry_price, entry_fee = price, fee
                 entry_index, entered_at = window.index, bar.ts
+                price_peak = bar.close
             else:
                 quantity = ZERO
 
