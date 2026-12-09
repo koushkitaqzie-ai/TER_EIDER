@@ -244,6 +244,45 @@ class BotRouter:
         return False
 
 
+TELEGRAM_TEXT_LIMIT = 3900
+# Telegram caps messages at 4096 UTF-16 units; HTML tags and Persian
+# characters inflate counts, so stay well below the cap when chunking.
+
+
+async def _send_chunked(
+    tg: TelegramClient,
+    ctx: UpdateContext,
+    text_html: str,
+    reply_markup: dict[str, Any] | None,
+) -> int:
+    """Send `text_html` as one or more messages split on line boundaries.
+
+    An over-limit send raises TelegramTransportError ("message is too
+    long") that the update loop only logs - the press then looks dead to
+    the user. Chunking keeps long reports (rejections, exports) and
+    fallback sends deliverable; only the last chunk carries the keyboard.
+    """
+    chunks: list[str] = []
+    current = ""
+    for line in text_html.split("\n"):
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > TELEGRAM_TEXT_LIMIT and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    if not chunks:
+        chunks = [text_html]
+    last_id = 0
+    for index, chunk in enumerate(chunks):
+        markup = reply_markup if index == len(chunks) - 1 else None
+        res = await tg.send_message(ctx.chat_id, chunk, reply_markup=markup)
+        last_id = res.message_id
+    return last_id
+
+
 async def _reply_or_edit(
     tg: TelegramClient,
     ctx: UpdateContext,
@@ -252,20 +291,21 @@ async def _reply_or_edit(
     *,
     edit: bool = True,
 ) -> int:
-    if edit and ctx.message_id is not None:
-        res = await tg.edit_message_text(
-            ctx.chat_id,
-            ctx.message_id,
-            text_html,
-            reply_markup=reply_markup,
-        )
-        return res.message_id
-    res = await tg.send_message(
-        ctx.chat_id,
-        text_html,
-        reply_markup=reply_markup,
-    )
-    return res.message_id
+    if edit and ctx.message_id is not None and len(text_html) <= TELEGRAM_TEXT_LIMIT:
+        try:
+            res = await tg.edit_message_text(
+                ctx.chat_id,
+                ctx.message_id,
+                text_html,
+                reply_markup=reply_markup,
+            )
+            return res.message_id
+        except TelegramTransportError as exc:
+            # "message is not modified" is normalized inside the client;
+            # any other edit failure (message deleted / too old) falls
+            # back to a fresh send instead of dying silently.
+            log.warning("edit_message_text failed (%s); sending new message", exc.message)
+    return await _send_chunked(tg, ctx, text_html, reply_markup)
 
 
 async def _clear_input_mode(session: AsyncSession, chat_id: int) -> LiveWindowState:

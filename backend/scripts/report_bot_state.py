@@ -28,6 +28,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.bot import reporter
+from app.models.bot import LiveWindowState
 from app.models.feed import ExchangeInstrument
 from app.models.live import PaperPlan, PaperPlanLeg, PlanCycle
 from app.models.portfolio import PortfolioPolicy, StrategyCalibration
@@ -86,6 +87,20 @@ async def _collect() -> dict:
         out["calibration_total"] = (
             await session.execute(select(func.count(StrategyCalibration.id)))
         ).scalar_one()
+        # Chat state: pending input modes + the last handler/transport
+        # error the update loop persisted (dead-press diagnostics).
+        out["chat_states"] = [
+            {
+                "chat_id": st.chat_id,
+                "awaiting_input": st.awaiting_input,
+                "export_format": st.export_format,
+                "live_window": st.live_window_active,
+                "last_error_at": st.last_error_at,
+                "last_error": st.last_error_summary or "",
+            }
+            for st in ((await session.execute(select(LiveWindowState))).scalars())
+        ]
+
         out["calibrations"] = list(
             (
                 await session.execute(
@@ -359,6 +374,17 @@ def render(data: dict) -> str:
         lines.append("| - | - | no running plans | - | - |")
 
     lines += ["", "## Export probe (export submenu)", "", f"- {data.get('export', '-')}"]
+
+    lines += ["", "## Chat state (input modes + last handler error)", ""]
+    for st in data.get("chat_states", []):
+        err = str(st["last_error"] or "-").replace("\n", " ")[:300]
+        lines.append(
+            f"- chat {st['chat_id']}: awaiting_input=`{st['awaiting_input'] or '-'}` "
+            f"format={st['export_format']} live_window={st['live_window']} | "
+            f"last_error_at={st['last_error_at'] or '-'} | {err}"
+        )
+    if not data.get("chat_states"):
+        lines.append("- no chat state rows")
 
     lines += [
         "",

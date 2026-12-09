@@ -1,0 +1,56 @@
+# Patch the active portfolio policy's scoring gates (dispatch-only).
+# Used for owner-approved policy changes, e.g. relaxing the paper gates
+# (min_trade_count / min_net_edge_bps) so the paper robot trades.
+name: Update portfolio policy
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_trade_count:
+        description: "New min_trade_count (empty = keep)"
+        required: false
+        type: string
+      min_net_edge_bps:
+        description: "New min_net_edge_bps (empty = keep)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cts-update-policy
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Patch active portfolio policy
+    environment: paper-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend runtime
+        run: pip install -r backend/requirements.txt
+
+      - name: Apply policy patch
+        env:
+          CTS_ENV: production
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+          MIN_TRADE_COUNT: ${{ inputs.min_trade_count }}
+          MIN_NET_EDGE_BPS: ${{ inputs.min_net_edge_bps }}
+        run: |
+          cd backend
+          ARGS=""
+          if [ -n "$MIN_TRADE_COUNT" ]; then ARGS="$ARGS --min-trade-count $MIN_TRADE_COUNT"; fi
+          if [ -n "$MIN_NET_EDGE_BPS" ]; then ARGS="$ARGS --min-net-edge-bps $MIN_NET_EDGE_BPS"; fi
+          if [ -z "$ARGS" ]; then echo "no inputs given" >&2; exit 2; fi
+          python -m scripts.update_portfolio_policy $ARGS
