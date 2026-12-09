@@ -187,7 +187,8 @@ async def _calibrate(out_path: str | None) -> int:
                     if trades_ok and edge_ok:
                         gate_pass += 1
                     lines.append(
-                        f"{where} | params#{checksum[:6]} | trades={result.trade_count} "
+                        f"{where} | bars={len(bars)} warmup={strategy.warmup()} "
+                        f"| params#{checksum[:6]} | trades={result.trade_count} "
                         f"(min {policy.min_trade_count}) | avg={result.avg_trade_return_pct}% "
                         f"net={net_bps:.1f}bps (min {policy.min_net_edge_bps}) | {verdict} | {action}"
                     )
