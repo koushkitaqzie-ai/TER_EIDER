@@ -1,0 +1,52 @@
+name: Bot state report
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  report:
+    name: Read-only bot state (engine, decisions, menu probes)
+    environment: paper-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend runtime
+        run: pip install -r backend/requirements.txt
+
+      - name: Collect bot state
+        env:
+          CTS_ENV: production
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+        run: |
+          cd backend
+          python -m scripts.report_bot_state --out /tmp/bot_state.md
+
+      - name: Publish report as issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f /tmp/bot_state.md ]; then
+            echo "# Bot state report" > /tmp/bot_state.md
+            echo "" >> /tmp/bot_state.md
+            echo "Step \`Collect bot state\` produced no report file - check the Actions run." >> /tmp/bot_state.md
+          fi
+          NUM=$(gh issue list --state all --search "Bot state in:title" --json number -q '.[0].number' | head -1)
+          if [ -n "$NUM" ]; then
+            gh issue edit "$NUM" --body-file /tmp/bot_state.md
+          else
+            gh issue create --title "Bot state report" --body-file /tmp/bot_state.md
+          fi
