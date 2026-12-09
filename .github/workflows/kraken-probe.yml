@@ -1,0 +1,52 @@
+name: Kraken history probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  probe:
+    name: Does kraken OHLC honor an old since?
+    environment: paper-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend runtime
+        run: pip install -r backend/requirements.txt
+
+      - name: Run probe
+        env:
+          CTS_ENV: production
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+        run: |
+          cd backend
+          python -m scripts.probe_kraken_history --out /tmp/kraken_probe.md
+
+      - name: Publish report as issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f /tmp/kraken_probe.md ]; then
+            echo "# Kraken history probe" > /tmp/kraken_probe.md
+            echo "" >> /tmp/kraken_probe.md
+            echo "Step \`Run probe\` produced no report file - check the Actions run." >> /tmp/kraken_probe.md
+          fi
+          NUM=$(gh issue list --state all --search "Kraken history probe in:title" --json number -q '.[0].number' | head -1)
+          if [ -n "$NUM" ]; then
+            gh issue edit "$NUM" --body-file /tmp/kraken_probe.md
+          else
+            gh issue create --title "Kraken history probe" --body-file /tmp/kraken_probe.md
+          fi
