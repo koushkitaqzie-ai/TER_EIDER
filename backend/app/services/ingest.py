@@ -1,5 +1,6 @@
 import hashlib
 import itertools
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -32,6 +33,33 @@ def _digest_rows(rows) -> str:
             f"{row.ts.isoformat()},{row.open},{row.high},{row.low},{row.close},{row.volume}\n".encode()
         )
     return digest.hexdigest()
+
+
+def _calibration_checksum_matches(calibration, prefix) -> bool:
+    """Does `calibration.data_checksum` still describe bars up to
+    `calibrated_through`?
+
+    Two writers exist for data_checksum:
+    - research runs store the raw bar digest (`_digest_rows`);
+    - scripts/refresh_calibrations.py stores a params-aware digest so two
+      live param-variants of one strategy (e.g. mean_reversion under the
+      ultra and short plans) can coexist under the table's unique key.
+
+    Accept either scheme: a row only goes stale when the HISTORICAL bars
+    up to calibrated_through actually changed (a rewrite), not because a
+    new bar appended after calibration - which is what happened to every
+    fresh row before this dual-scheme check (they were flagged stale on
+    the next tail write and the scorer rejected with stale_calibration).
+    """
+    if _digest_rows(prefix) == calibration.data_checksum:
+        return True
+    digest = hashlib.sha256()
+    digest.update(str(calibration.dataset_id).encode())
+    digest.update(json.dumps(calibration.params, sort_keys=True).encode())
+    for row in prefix:
+        digest.update(row.ts.isoformat().encode())
+        digest.update(str(row.close).encode())
+    return digest.hexdigest()[:64] == calibration.data_checksum
 
 
 def next_bar_due(timeframe: str, now: datetime | None = None) -> datetime:
@@ -203,7 +231,7 @@ async def refresh_dataset_stats(session, dataset: MarketDataset) -> None:
     )
     for calibration in calibrations:
         prefix = [row for row in rows if row.ts <= calibration.calibrated_through]
-        if _digest_rows(prefix) != calibration.data_checksum:
+        if not _calibration_checksum_matches(calibration, prefix):
             calibration.is_stale = True
 
 
