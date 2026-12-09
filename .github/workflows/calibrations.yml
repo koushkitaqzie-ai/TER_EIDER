@@ -16,7 +16,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CTS_DATABASE_URL: ${{ secrets.PAPER_DATABASE_URL }}
+  CTS_ENV: production
+  CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+  CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
 
 jobs:
   calibrate:
@@ -47,7 +49,8 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const body = fs.readFileSync('/tmp/calibrations.md', 'utf8');
+            let body = '(no report file - the script crashed before writing it)';
+            try { body = fs.readFileSync('/tmp/calibrations.md', 'utf8'); } catch (e) { body += ': ' + e.message; }
             const title = 'Calibration refresh report';
             const issues = await github.paginate(github.rest.issues.listForRepo, {
               owner: context.repo.owner,
