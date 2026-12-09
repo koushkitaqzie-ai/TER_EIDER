@@ -159,3 +159,91 @@ def test_stop_cooldown_blocks_churn() -> None:
     assert no_cooldown.trade_count >= 3
     assert with_cooldown.trade_count < no_cooldown.trade_count
     assert with_cooldown.final_equity > no_cooldown.final_equity
+
+
+def _staircase_crash_bars() -> list[Bar]:
+    """Four stop cycles: flat base -> -15% crash -> flat at the new level.
+
+    With ``_AlwaysEnter`` the position re-enters after each stop's
+    cooldown, producing one stop per cycle (4 total without the guard).
+    """
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    prices: list[Decimal] = []
+    base = Decimal("100")
+    for _cycle in range(4):
+        prices += [base] * 10
+        prices.append(base * Decimal("0.85"))
+        prices += [base * Decimal("0.85")] * 20
+        base = base * Decimal("0.85")
+    return [
+        Bar(
+            ts=start + timedelta(hours=index),
+            open=price,
+            high=price + Decimal("1"),
+            low=price - Decimal("1"),
+            close=price,
+            volume=Decimal("100"),
+        )
+        for index, price in enumerate(prices)
+    ]
+
+
+class _AlwaysEnter:
+    """Minimal strategy protocol: always wants in, never signals out."""
+
+    def warmup(self) -> int:
+        return 5
+
+    def decide(self, window, in_position: bool):
+        from app.services.strategies import Signal
+
+        return Signal.HOLD if in_position else Signal.ENTER_LONG
+
+
+def test_stoploss_guard_blocks_reentries_after_stop_streak() -> None:
+    from app.services.protections import DEFAULT_STOPLOSS_GUARD
+
+    bars = _staircase_crash_bars()
+    base = dict(
+        initial_cash=Decimal("10000"),
+        fee_bps=Decimal("10"),
+        slippage_bps=Decimal("5"),
+        stop_loss_pct=Decimal("3"),
+        stop_cooldown_bars=6,
+    )
+
+    guarded = run(
+        bars,
+        _AlwaysEnter(),
+        BacktestConfig(**base, stoploss_guard=DEFAULT_STOPLOSS_GUARD),
+    )
+    # Three stops trip the guard (limit 3, lookback 168 bars); every
+    # later re-entry in the fourth cycle is blocked -> exactly 3 trades,
+    # all hard-stop exits, no position left open at end of data.
+    assert guarded.trade_count == 3
+    assert all(trade.exit_reason == "stop_loss" for trade in guarded.trades)
+    assert all(trade.return_pct < 0 for trade in guarded.trades)
+
+    unguarded = run(bars, _AlwaysEnter(), BacktestConfig(**base))
+    # Without the guard the fourth cycle stops too and a final re-entry
+    # stays open until end of data -> proves the fixture exercises it.
+    assert unguarded.trade_count == 5
+    assert unguarded.trade_count > guarded.trade_count
+    assert [t.exit_reason for t in unguarded.trades] == [
+        "stop_loss",
+        "stop_loss",
+        "stop_loss",
+        "stop_loss",
+        "signal",
+    ]
+
+
+def test_guard_defaults_off_keeps_existing_reports_comparable() -> None:
+    default_cfg = BacktestConfig(
+        initial_cash=Decimal("10000"),
+        fee_bps=Decimal("10"),
+        slippage_bps=Decimal("5"),
+        stop_loss_pct=Decimal("3"),
+        stop_cooldown_bars=6,
+    )
+    assert default_cfg.stoploss_guard is None

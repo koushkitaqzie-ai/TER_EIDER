@@ -842,3 +842,38 @@ def test_update_age_seconds_reads_message_and_callback_dates() -> None:
     assert alert_worker.update_age_seconds(no_date, now_ts) is None
     # Anything beyond the window threshold is droppable backlog.
     assert alert_worker.update_age_seconds(stale_cb, now_ts) > alert_worker.STALE_UPDATE_SECONDS
+
+
+async def test_worker_error_push_dedupes_per_day_and_updates_state(session_factory) -> None:
+    """_record_worker_error persists last_error AND queues one deduped push."""
+    from sqlalchemy import delete
+
+    from app.workers.alert_worker import _record_worker_error
+
+    admin_ids = frozenset({99887766})
+    async with session_factory() as session:
+        async with session.begin():
+            await session.execute(delete(SentAlert).where(SentAlert.chat_id == 99887766))
+
+    summary = "unit-test worker failure (synthetic)"
+    await _record_worker_error(session_factory, admin_ids, summary)
+    # Second identical failure the same day must NOT double-notify.
+    await _record_worker_error(session_factory, admin_ids, summary)
+
+    async with session_factory() as session:
+        rows = list((await session.execute(select(SentAlert).where(SentAlert.chat_id == 99887766))).scalars())
+        state = await session.get(LiveWindowState, 99887766)
+    assert len(rows) == 1
+    assert rows[0].category == "error"
+    assert rows[0].status == "pending"
+    assert rows[0].dedupe_key.startswith("worker_error:")
+    assert summary[:50] in rows[0].text_body
+    assert state is not None
+    assert summary[:50] in (state.last_error_summary or "")
+    assert state.last_error_at is not None
+
+    # A different error text the same day is a new notification.
+    await _record_worker_error(session_factory, admin_ids, "another synthetic failure")
+    async with session_factory() as session:
+        rows = list((await session.execute(select(SentAlert).where(SentAlert.chat_id == 99887766))).scalars())
+    assert len(rows) == 2

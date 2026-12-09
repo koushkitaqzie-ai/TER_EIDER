@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from app.core.decimals import BPS, HUNDRED, ZERO, quantize_down, to_str
 from app.services import positions
+from app.services.protections import StoplossGuardPolicy, stoploss_guard_blocks
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,11 @@ class BacktestConfig:
     # Fixed take-profit: force an exit at the first close at or above
     # entry * (1 + take_profit_pct/100). None disables it.
     take_profit_pct: Decimal | None = None
+    # Loss-streak entry guard (StoplossGuard concept): block re-entries
+    # while >= stop_limit losing hard stops closed within lookback_bars.
+    # None disables it — the default keeps every existing sweep/baseline
+    # report comparable; live runs the same policy always-on.
+    stoploss_guard: StoplossGuardPolicy | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +103,10 @@ class Trade:
     fee_paid: Decimal
     return_pct: Decimal
     bars_held: int
+    # Why the position closed: "signal" (strategy EXIT / end of data),
+    # "stop_loss" (hard or trailing stop), "take_profit" (fixed TP).
+    # Default keeps existing constructors working.
+    exit_reason: str = "signal"
 
     def as_dict(self) -> dict:
         return {
@@ -108,6 +118,7 @@ class Trade:
             "fee_paid": to_str(self.fee_paid),
             "return_pct": to_str(self.return_pct),
             "bars_held": self.bars_held,
+            "exit_reason": self.exit_reason,
         }
 
 
@@ -152,6 +163,7 @@ def _close_position(
     exit_price: Decimal,
     fee_bps: Decimal,
     bars_held: int,
+    exit_reason: str = "signal",
 ) -> tuple[Decimal, "Trade"]:
     """Settle an open long at `exit_price` and return (cash_after, trade)."""
     gross = quantity * exit_price
@@ -168,6 +180,7 @@ def _close_position(
         fee_paid=entry_fee + exit_fee,
         return_pct=return_pct,
         bars_held=bars_held,
+        exit_reason=exit_reason,
     )
     return cash + gross - exit_fee, trade
 
@@ -189,6 +202,9 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
     no_entry_before = 0  # bar index gate set by a hard-stop cooldown
     price_peak = ZERO  # highest close since entry (trailing-stop high-water)
     trades: list[Trade] = []
+    # (exit bar index, return_pct) per closed hard stop — feeds the
+    # loss-streak entry guard when one is configured.
+    stop_exits: list[tuple[int, Decimal]] = []
     peak = cash
     max_drawdown = ZERO
     window = BarWindow(bars)
@@ -197,6 +213,11 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
 
     while True:
         bar = window.current
+        guard_policy = config.stoploss_guard
+        guard_on = guard_policy is not None and stoploss_guard_blocks(
+            ((window.index - idx, ret) for idx, ret in stop_exits),
+            guard_policy,
+        )
         signal = strategy.decide(window, quantity > ZERO)
 
         stop_level = None
@@ -231,8 +252,10 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
                 exit_price=_sell_price(bar.close, config.slippage_bps),
                 fee_bps=config.fee_bps,
                 bars_held=window.index - entry_index,
+                exit_reason="stop_loss",
             )
             trades.append(stop_trade)
+            stop_exits.append((window.index, stop_trade.return_pct))
             quantity = ZERO
             no_entry_before = window.index + config.stop_cooldown_bars
 
@@ -250,11 +273,17 @@ def run(bars: list[Bar], strategy, config: BacktestConfig) -> BacktestResult:
                 exit_price=_sell_price(bar.close, config.slippage_bps),
                 fee_bps=config.fee_bps,
                 bars_held=window.index - entry_index,
+                exit_reason="take_profit",
             )
             trades.append(tp_trade)
             quantity = ZERO
 
-        elif signal is Signal.ENTER_LONG and quantity == ZERO and window.index >= no_entry_before:
+        elif (
+            signal is Signal.ENTER_LONG
+            and quantity == ZERO
+            and window.index >= no_entry_before
+            and not guard_on
+        ):
             price = _buy_price(bar.close, config.slippage_bps)
             budget = cash * config.allocation_pct / HUNDRED
             fee_rate = config.fee_bps / BPS

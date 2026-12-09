@@ -528,6 +528,18 @@ async def refresh_active_live_windows(
                 log.warning("live window refresh failed chat=%s err=%s", state.chat_id, safe_err)
                 state.last_error_summary = safe_err
                 state.last_error_at = now
+                # Push the unrecovered failure to this chat as well —
+                # deduped per distinct error per day so a broken window
+                # notifies once, not on every refresh tick.
+                await enqueue_alert(
+                    session,
+                    chat_id=state.chat_id,
+                    dedupe_key=(
+                        f"worker_error:{now:%Y%m%d}:{hashlib.sha1(safe_err.encode('utf-8')).hexdigest()[:10]}"
+                    ),
+                    category="error",
+                    text_body=f"⚠️ live window refresh failed\n{safe_err[:400]}",
+                )
                 continue
             log.warning(
                 "live window edit of %s failed (%s); sent new message",

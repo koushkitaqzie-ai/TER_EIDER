@@ -1,0 +1,84 @@
+name: Significance report
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: "Symbol to test (e.g. BTC/USD)"
+        required: false
+        default: "BTC/USD"
+      horizon:
+        description: "Horizon probe key from HORIZON_PROBES (e.g. mid)"
+        required: false
+        default: "mid"
+      resamples:
+        description: "Bootstrap resamples"
+        required: false
+        default: "1000"
+      seed:
+        description: "Bootstrap seed"
+        required: false
+        default: "42"
+      stop_loss_pct:
+        description: "Hard stop percent (live parity)"
+        required: false
+        default: "3"
+      cooldown_bars:
+        description: "Stop re-entry cooldown bars"
+        required: false
+        default: "6"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  significance:
+    name: Bootstrap significance test for one configuration
+    environment: paper-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend runtime
+        run: pip install -r backend/requirements.txt
+
+      - name: Run significance test
+        env:
+          CTS_ENV: production
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+        run: |
+          cd backend
+          python -m scripts.run_significance \
+            --symbol "${{ inputs.symbol }}" \
+            --horizon "${{ inputs.horizon }}" \
+            --resamples "${{ inputs.resamples }}" \
+            --seed "${{ inputs.seed }}" \
+            --stop-loss-pct "${{ inputs.stop_loss_pct }}" \
+            --cooldown-bars "${{ inputs.cooldown_bars }}" \
+            --out /tmp/significance.md
+
+      - name: Publish report as issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f /tmp/significance.md ]; then
+            echo "# Significance report" > /tmp/significance.md
+            echo "" >> /tmp/significance.md
+            echo "Step \`Run significance test\` produced no report file - check the Actions run." >> /tmp/significance.md
+          fi
+          NUM=$(gh issue list --state all --search "Significance report in:title" --json number -q '.[0].number' | head -1)
+          if [ -n "$NUM" ]; then
+            gh issue edit "$NUM" --body-file /tmp/significance.md
+          else
+            gh issue create --title "Significance report" --body-file /tmp/significance.md
+          fi
