@@ -40,10 +40,9 @@ jobs:
         run: pip install -r requirements.txt
       - name: Refresh calibrations
         working-directory: backend
-        env:
-          CTS_ROLE: calibrate
         run: python -m scripts.refresh_calibrations --out /tmp/calibrations.md
       - name: Publish report issue
+        if: always()
         uses: actions/github-script@v7
         with:
           script: |
