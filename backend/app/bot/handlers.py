@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot import keyboards, monitor, reporter, watchlist
 from app.bot.config import redact_secrets
 from app.bot.formatting import esc, fmt_decimal, fmt_ts, plan_status_label
-from app.bot.telegram_client import TelegramClient, TelegramTransportError
+from app.bot.telegram_client import TelegramClient, TelegramMessageResult, TelegramTransportError
 from app.core.constants import API_VERSION, LIVE_TRADING_SUPPORTED, PlanStatus
 from app.models.audit import AuditLog
 from app.models.bot import LiveWindowState, SentAlert, WatchlistItem
@@ -573,21 +573,34 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         state = await monitor.ensure_chat_state(session, ctx.chat_id)
         rendered = await reporter.render_live_window(session, now=now)
         target_msg_id = ctx.message_id or state.live_message_id
+        res: TelegramMessageResult | None = None
         if target_msg_id is not None:
-            res = await tg.edit_message_text(
-                ctx.chat_id,
-                target_msg_id,
-                rendered,
-                reply_markup=keyboards.live_window_inline_kb(),
-            )
-            state.live_message_id = res.message_id
-        else:
+            try:
+                res = await tg.edit_message_text(
+                    ctx.chat_id,
+                    target_msg_id,
+                    rendered,
+                    reply_markup=keyboards.live_window_inline_kb(),
+                )
+            except TelegramTransportError as exc:
+                # The target may be media (e.g. an export document the user
+                # pressed the button on) or gone. Fall back to a fresh
+                # message and REPOINT live_message_id so later refreshes
+                # heal instead of failing on the same id forever (this raw
+                # edit was the source of the recorded "there is no text in
+                # the message to edit" errors).
+                log.warning(
+                    "lv:refresh edit of %s failed (%s); sending new message",
+                    target_msg_id,
+                    exc.message,
+                )
+        if res is None:
             res = await tg.send_message(
                 ctx.chat_id,
                 rendered,
                 reply_markup=keyboards.live_window_inline_kb(),
             )
-            state.live_message_id = res.message_id
+        state.live_message_id = res.message_id
         stable_lines = [ln for ln in rendered.splitlines() if not ln.startswith("🕒 آخرین بروزرسانی:")]
         state.live_window_active = True
         state.last_rendered_hash = hashlib.sha256("\n".join(stable_lines).encode("utf-8")).hexdigest()

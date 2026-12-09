@@ -507,8 +507,35 @@ async def refresh_active_live_windows(
             state.last_refreshed_at = now
             updated += 1
         except TelegramTransportError as exc:
-            safe_err = redact_secrets(exc.message, (bot_token,) if bot_token else ())[:500]
-            log.warning("live window edit failed chat=%s err=%s", state.chat_id, safe_err)
-            state.last_error_summary = safe_err
-            state.last_error_at = now
+            # The target may be media (an export document) or deleted:
+            # fall back to a fresh message and REPOINT live_message_id so
+            # the next refresh edits text again instead of failing on the
+            # same id forever. last_error only records UNRECOVERED
+            # failures, with the offending target id for diagnosis.
+            edit_err = redact_secrets(exc.message, (bot_token,) if bot_token else ())
+            try:
+                res = await tg.send_message(
+                    state.chat_id,
+                    rendered,
+                    reply_markup=keyboards.live_window_inline_kb(),
+                )
+            except TelegramTransportError as send_exc:
+                safe_err = (
+                    f"edit: {edit_err} | send: "
+                    f"{redact_secrets(send_exc.message, (bot_token,) if bot_token else ())} "
+                    f"[target={state.live_message_id}]"
+                )[:500]
+                log.warning("live window refresh failed chat=%s err=%s", state.chat_id, safe_err)
+                state.last_error_summary = safe_err
+                state.last_error_at = now
+                continue
+            log.warning(
+                "live window edit of %s failed (%s); sent new message",
+                state.live_message_id,
+                edit_err,
+            )
+            state.live_message_id = res.message_id
+            state.last_rendered_hash = digest
+            state.last_refreshed_at = now
+            updated += 1
     return updated
