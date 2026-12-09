@@ -4,6 +4,7 @@ FAMILIES = {
     "trend_sma_cross": Family.TREND,
     "mean_reversion_zscore": Family.MEAN_REVERSION,
     "breakout_donchian": Family.BREAKOUT,
+    "rsi_pullback": Family.MOMENTUM,
 }
 
 

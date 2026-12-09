@@ -12,3 +12,7 @@ pytest==9.2.0
 pytest-asyncio==1.3.0
 ruff==0.14.2
 mypy==1.18.2
+
+# optional research/signal stack (TA-Lib wheels bundle the C library)
+ta-lib==0.8.4
+numpy==2.4.6
