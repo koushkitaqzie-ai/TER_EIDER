@@ -1,0 +1,76 @@
+# Refresh StrategyCalibration rows for every running plan leg by backtesting
+# its live params over the stored bars (dispatch-only: runs on demand, not on
+# a schedule). Publishes the report as an issue so the result survives the
+# blocked Actions log viewer.
+name: Refresh calibrations
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: refresh-calibrations
+  cancel-in-progress: false
+
+env:
+  CTS_DATABASE_URL: ${{ secrets.PAPER_DATABASE_URL }}
+
+jobs:
+  calibrate:
+    name: Backtest legs and upsert calibrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: paper-live
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('backend/requirements*.txt') }}
+          restore-keys: ${{ runner.os }}-pip-
+      - name: Install dependencies
+        working-directory: backend
+        run: pip install -r requirements.txt
+      - name: Refresh calibrations
+        working-directory: backend
+        env:
+          CTS_ROLE: calibrate
+        run: python -m scripts.refresh_calibrations --out /tmp/calibrations.md
+      - name: Publish report issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('/tmp/calibrations.md', 'utf8');
+            const title = 'Calibration refresh report';
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'report',
+              per_page: 100,
+            });
+            const found = issues.find((i) => i.title === title);
+            if (found) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: found.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['report'],
+              });
+            }

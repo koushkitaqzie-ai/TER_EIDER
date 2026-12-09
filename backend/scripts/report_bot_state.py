@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.bot import reporter
 from app.models.feed import ExchangeInstrument
 from app.models.live import PaperPlan, PaperPlanLeg, PlanCycle
+from app.models.portfolio import PortfolioPolicy, StrategyCalibration
 from app.models.simulation import DecisionRecord, Fill, Order
 
 WINDOW = timedelta(hours=48)
@@ -62,6 +63,59 @@ async def _collect() -> dict:
                     "params": str(legs[0].params) if legs else "-",
                 }
             )
+
+        # Scoring policy: the two gates score_candidate applies AFTER
+        # calibration (why can entries exist yet never place an order).
+        policy_row = (
+            await session.execute(select(PortfolioPolicy).where(PortfolioPolicy.is_active).limit(1))
+        ).scalar_one_or_none()
+        out["policy"] = (
+            {
+                "name": policy_row.name,
+                "min_trade_count": policy_row.min_trade_count,
+                "min_net_edge_bps": str(policy_row.min_net_edge_bps),
+                "max_calibration_age_days": policy_row.max_calibration_age_days,
+                "max_positions": policy_row.max_positions,
+            }
+            if policy_row is not None
+            else None
+        )
+
+        # Calibration inventory: without rows the scorer rejects with
+        # no_calibration (nothing else in the repo writes them).
+        out["calibration_total"] = (
+            await session.execute(select(func.count(StrategyCalibration.id)))
+        ).scalar_one()
+        out["calibrations"] = list(
+            (
+                await session.execute(
+                    select(StrategyCalibration).order_by(StrategyCalibration.created_at.desc()).limit(12)
+                )
+            ).scalars()
+        )
+
+        # Per-plan performance: the plan-detail submenu path.
+        out["plan_perf"] = []
+        for plan in plans:
+            try:
+                perf = await reporter.compute_performance(session, plan_id=plan.id)
+                out["plan_perf"].append(
+                    f"| {plan.name} | OK | equity {perf.current_equity} "
+                    f"{perf.quote_asset} | {perf.closed_round_trips} | {perf.net_pnl} |"
+                )
+            except Exception:
+                head = traceback.format_exc().strip().splitlines()
+                out["plan_perf"].append(f"| {plan.name} | EXCEPTION | {' / '.join(head[-2:])} | - | - |")
+
+        # Export submenu payload path.
+        try:
+            trades_rows = await reporter.fetch_trades(session, limit=15)
+            export_snap = await reporter.compute_performance(session)
+            payload = reporter.build_export_payload(trades_rows, export_snap, "csv", label="probe")
+            out["export"] = f"OK — format={payload[0]} bytes={len(payload[1] or b'')} label={payload[2]}"
+        except Exception:
+            head = traceback.format_exc().strip().splitlines()
+            out["export"] = "EXCEPTION: " + " | ".join(head[-3:])
 
         # Engine heartbeat: latest cycle + 24h cycle count per plan.
         out["cycles"] = []
@@ -268,6 +322,43 @@ def render(data: dict) -> str:
         lines.append(f"- {side}: {count}")
     if not data["fills"]:
         lines.append("- none")
+
+    pol = data.get("policy")
+    lines += ["", "## Scoring policy (gates entries after calibration)", ""]
+    if pol:
+        lines += [
+            f"- policy: **{pol['name']}** (active)",
+            f"- min_trade_count: **{pol['min_trade_count']}**",
+            f"- min_net_edge_bps: **{pol['min_net_edge_bps']}**",
+            f"- max_calibration_age_days: {pol['max_calibration_age_days']}, "
+            f"max_positions: {pol['max_positions']}",
+        ]
+    else:
+        lines.append("- **no active PortfolioPolicy row found**")
+
+    lines += ["", f"## Calibration rows ({data.get('calibration_total', 0)} total)", ""]
+    for row in data.get("calibrations", []):
+        age_days = (now - row.calibrated_through).days
+        lines.append(
+            f"- {row.symbol} · {row.strategy_code} · trades={row.trade_count} "
+            f"avg={row.avg_trade_return_pct}% win={row.win_rate_pct}% · through "
+            f"{row.calibrated_through:%m-%d %H:%M} ({age_days}d ago) · stale={row.is_stale}"
+        )
+    if not data.get("calibrations"):
+        lines.append("- **none — every entry signal is rejected with no_calibration**")
+
+    lines += [
+        "",
+        "## Per-plan performance probes (plan-detail submenu)",
+        "",
+        "| plan | result | detail | trades | net |",
+        "|---|---|---|---:|---|",
+    ]
+    lines += data.get("plan_perf", [])
+    if not data.get("plan_perf"):
+        lines.append("| - | - | no running plans | - | - |")
+
+    lines += ["", "## Export probe (export submenu)", "", f"- {data.get('export', '-')}"]
 
     lines += [
         "",

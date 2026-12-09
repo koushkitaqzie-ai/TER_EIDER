@@ -317,7 +317,12 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
             continue
 
         calibration = await portfolio_service.latest_calibration(
-            session, plan.user_id, leg.symbol, strategy.code, strategy.version
+            session,
+            plan.user_id,
+            leg.symbol,
+            strategy.code,
+            strategy.version,
+            leg.params,
         )
         candidate = scoring.Candidate(
             symbol=leg.symbol,
