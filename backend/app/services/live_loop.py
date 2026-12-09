@@ -29,6 +29,7 @@ from app.services import (
     paper_service,
     portfolio_service,
     positions,
+    protections,
     quotes,
     scoring,
     strategies,
@@ -143,6 +144,11 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
     entry_ts_by_symbol = await positions.open_entry_ts(session, account.id) if held else {}
     # Latest hard-stop bar per symbol, for the re-entry cooldown below.
     recent_stops: dict[str, datetime] = {}
+    # Losing hard stops per symbol as (age_bars, return_pct) — feeds the
+    # loss-streak entry guard (StoplossGuard concept) further down. Both
+    # come from the same stop_loss DecisionRecord query.
+    stop_ages_by_symbol: dict[str, list[tuple[int, Decimal]]] = {}
+    timeframe_seconds = TIMEFRAME_SECONDS[plan.timeframe]
     stop_records = (
         await session.execute(
             select(DecisionRecord)
@@ -154,8 +160,24 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
     for record in stop_records:
         symbol = record.payload.get("symbol")
         bar_ts_raw = record.payload.get("bar_ts")
-        if symbol and bar_ts_raw and symbol not in recent_stops:
-            recent_stops[symbol] = datetime.fromisoformat(bar_ts_raw)
+        if not symbol or not bar_ts_raw:
+            continue
+        stop_ts = datetime.fromisoformat(bar_ts_raw)
+        if symbol not in recent_stops:
+            recent_stops[symbol] = stop_ts
+        close_raw = record.payload.get("close")
+        avg_raw = record.payload.get("avg_entry")
+        if close_raw is None or avg_raw is None:
+            continue
+        try:
+            stop_return_pct = (
+                (Decimal(str(close_raw)) - Decimal(str(avg_raw))) / Decimal(str(avg_raw)) * Decimal("100")
+            )
+        except Exception:
+            # Malformed payload — never count a stop we cannot price.
+            continue
+        age_bars = int((bar_ts - stop_ts).total_seconds() // timeframe_seconds)
+        stop_ages_by_symbol.setdefault(symbol, []).append((age_bars, stop_return_pct))
     counts = {
         "legs": len(legs),
         "skipped": 0,
@@ -312,6 +334,33 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
                     "symbol": leg.symbol,
                     "bar_ts": bar_ts.isoformat(),
                     "cooldown_bars": STOP_REENTRY_COOLDOWN_BARS,
+                },
+            )
+            continue
+
+        # Loss-streak guard (StoplossGuard concept): a per-stop cooldown
+        # breaks one churn cycle, but a symbol that keeps stopping out
+        # slips through cycle after cycle. Enough losing stops inside the
+        # rolling lookback blocks NEW entries on this symbol until the
+        # window ages them out — same predicate the backtest can opt into.
+        guard_events = stop_ages_by_symbol.get(leg.symbol) or []
+        if protections.stoploss_guard_blocks(guard_events):
+            _record(
+                session,
+                plan,
+                "entry",
+                "blocked",
+                "stoploss_guard",
+                {
+                    "symbol": leg.symbol,
+                    "bar_ts": bar_ts.isoformat(),
+                    "lookback_bars": protections.DEFAULT_STOPLOSS_GUARD.lookback_bars,
+                    "stop_limit": protections.DEFAULT_STOPLOSS_GUARD.stop_limit,
+                    "stops_in_window": sum(
+                        1
+                        for age_bars, _ in guard_events
+                        if age_bars <= protections.DEFAULT_STOPLOSS_GUARD.lookback_bars
+                    ),
                 },
             )
             continue

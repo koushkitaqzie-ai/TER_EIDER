@@ -10,6 +10,7 @@ Runs as the fourth isolated service alongside `api`, `feed`, and `engine`:
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import signal
@@ -84,10 +85,23 @@ async def _record_worker_error(
     try:
         async with session_factory() as session:
             async with session.begin():
+                # One push per distinct error per day: enqueue_alert
+                # dedupes on (chat_id, dedupe_key), so a flapping worker
+                # stays silent within the day while a new day — or a new
+                # error text — re-notifies the admin chats.
+                digest = hashlib.sha1(summary.encode("utf-8")).hexdigest()[:10]
+                dedupe_key = f"worker_error:{now:%Y%m%d}:{digest}"
                 for chat_id in sorted(admin_ids):
                     state = await monitor.ensure_chat_state(session, chat_id)
                     state.last_error_summary = summary[:500]
                     state.last_error_at = now
+                    await monitor.enqueue_alert(
+                        session,
+                        chat_id=chat_id,
+                        dedupe_key=dedupe_key,
+                        category="error",
+                        text_body=f"⚠️ worker error\n{summary[:400]}",
+                    )
     except Exception:
         log.exception("failed to persist worker error summary")
 
