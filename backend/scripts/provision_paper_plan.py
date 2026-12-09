@@ -33,7 +33,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.bot.reporter import HORIZON_PROBES
-from app.core.constants import PlanStatus
+from app.core.constants import Horizon, PlanStatus
 from app.models.account import User
 from app.models.bot import WatchlistItem
 from app.models.feed import ExchangeInstrument
@@ -69,6 +69,24 @@ PLAN_SPECS: list[dict[str, Any]] = [
     _spec("mid", "z25-mid"),
     _spec("long", "z25-long"),
 ]
+
+# Momentum lives in the mid horizon (calibration maps momentum -> mid), so it
+# has no HORIZON_PROBES entry of its own: the spec carries the sweep-picked
+# params (Issue #26) anchored to the strategy's catalogue defaults.
+PLAN_SPECS.append(
+    {
+        "name": "rsi-momentum",
+        "horizon": Horizon.MID.value,
+        "code": "rsi_pullback",
+        "params": {
+            "rsi_period": 7,
+            "adx_period": 14,
+            "buy_level": 35,
+            "sell_level": 75,
+            "adx_min": 20,
+        },
+    }
+)
 
 
 async def provision(session) -> list[str]:

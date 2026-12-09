@@ -46,19 +46,20 @@ async def _seed(db) -> None:
     await db.commit()
 
 
-async def test_provision_creates_four_running_plans(db) -> None:
+async def test_provision_creates_five_running_plans(db) -> None:
     await _seed(db)
 
     lines = await provision_paper_plan.provision(db)
     assert any("created" in line for line in lines)
 
     plans = list((await db.execute(select(PaperPlan))).scalars())
-    assert len(plans) == 4
+    assert len(plans) == 5
     assert {plan.name for plan in plans} == {
         "z25-ultra-short",
         "z25-short",
         "z25-mid",
         "z25-long",
+        "rsi-momentum",
     }
     for plan in plans:
         assert plan.status == PlanStatus.RUNNING.value
@@ -68,14 +69,20 @@ async def test_provision_creates_four_running_plans(db) -> None:
 
     # one BTC leg per plan with the data-picked params
     legs = list((await db.execute(select(PaperPlanLeg))).scalars())
-    assert len(legs) == 4
-    by_plan = {leg.horizon: leg for leg in legs}
-    assert by_plan["ultra_short"].params["enter_z"] == "-2.5"
-    assert by_plan["ultra_short"].params["period"] == 12
-    assert by_plan["short"].params["enter_z"] == "-3.0"
-    assert by_plan["short"].params["period"] == 30
-    assert by_plan["mid"].params == dict(HORIZON_PROBES["mid"][1])
-    assert by_plan["long"].params == dict(HORIZON_PROBES["long"][1])
+    assert len(legs) == 5
+    # two plans share the mid horizon (z25-mid + rsi-momentum): key by name
+    name_of = {plan.id: plan.name for plan in plans}
+    by_name = {name_of[leg.plan_id]: leg for leg in legs}
+    assert by_name["z25-ultra-short"].params["enter_z"] == "-2.5"
+    assert by_name["z25-ultra-short"].params["period"] == 12
+    assert by_name["z25-short"].params["enter_z"] == "-3.0"
+    assert by_name["z25-short"].params["period"] == 30
+    assert by_name["z25-mid"].params == dict(HORIZON_PROBES["mid"][1])
+    assert by_name["z25-long"].params == dict(HORIZON_PROBES["long"][1])
+    # momentum: sweep-picked overrides on top of the strategy defaults
+    assert by_name["rsi-momentum"].params["rsi_period"] == 7
+    assert by_name["rsi-momentum"].params["sell_level"] == 75
+    assert by_name["rsi-momentum"].params["adx_min"] == 20
 
     # policy was auto-created
     policies = list((await db.execute(select(PortfolioPolicy))).scalars())
@@ -92,22 +99,30 @@ async def test_provision_is_idempotent(db) -> None:
 
     plans = list((await db.execute(select(PaperPlan))).scalars())
     legs = list((await db.execute(select(PaperPlanLeg))).scalars())
-    assert len(plans) == 4
-    assert len(legs) == 4
+    assert len(plans) == 5
+    assert len(legs) == 5
 
 
 def test_plan_specs_build_and_anchor_to_reporter_probes() -> None:
-    assert [spec["horizon"] for spec in provision_paper_plan.PLAN_SPECS] == [
-        "ultra_short",
-        "short",
-        "mid",
-        "long",
+    assert [spec["name"] for spec in provision_paper_plan.PLAN_SPECS] == [
+        "z25-ultra-short",
+        "z25-short",
+        "z25-mid",
+        "z25-long",
+        "rsi-momentum",
     ]
     for spec in provision_paper_plan.PLAN_SPECS:
-        probe_code, probe_params = HORIZON_PROBES[spec["horizon"]]
-        assert spec["code"] == probe_code
-        # every probe key survives; overrides may only re-value, not drop
-        assert set(spec["params"]) == set(probe_params)
+        if spec["code"] == "rsi_pullback":
+            # momentum anchors to the strategy catalogue instead (mid horizon)
+            defaults = next(
+                entry["defaults"] for entry in strategies.catalogue() if entry["code"] == "rsi_pullback"
+            )
+            assert set(spec["params"]) == set(defaults)
+        else:
+            probe_code, probe_params = HORIZON_PROBES[spec["horizon"]]
+            assert spec["code"] == probe_code
+            # every probe key survives; overrides may only re-value, not drop
+            assert set(spec["params"]) == set(probe_params)
         strategy = strategies.build(spec["code"], provision_paper_plan.LEG_VERSION, spec["params"])
         assert strategy.warmup() >= 1
     # the z25 overrides are the data-picked thresholds (Issue #14)
@@ -135,4 +150,4 @@ async def test_provision_relabels_never_traded_account_to_dataset_exchange(db) -
     account = (await db.execute(select(SimulationAccount))).scalars().one()
     assert account.exchange_code == "kraken"
     plans = list((await db.execute(select(PaperPlan))).scalars())
-    assert len(plans) == 4
+    assert len(plans) == 5
