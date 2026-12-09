@@ -159,7 +159,7 @@ async def _run(args: argparse.Namespace, out_path: Path) -> int:
         fee_bps, slippage_bps = await _costs(session)
         dataset = await _latest_dataset(session, args.symbol)
         if dataset is None:
-            available = (
+            symbols_with_data = (
                 (
                     await session.execute(
                         select(MarketDataset.symbol)
@@ -172,7 +172,8 @@ async def _run(args: argparse.Namespace, out_path: Path) -> int:
                 .all()
             )
             raise RuntimeError(
-                f"no 1h dataset for {args.symbol!r} — available: {', '.join(available) or 'none'}"
+                f"no 1h dataset for {args.symbol!r} — available: "
+                f"{', '.join(symbols_with_data) or 'none'}"
             )
         bars = await load_bars(session, dataset.id)
 
