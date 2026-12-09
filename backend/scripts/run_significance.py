@@ -15,7 +15,7 @@ trades is not modelled.
 
 Usage:
     CTS_DATABASE_URL=... python -m scripts.run_significance \
-        [--symbol BTC/USD] [--horizon mid] [--params-json '{"fast":20}'] \
+        [--symbol BTC/USDT] [--horizon mid] [--params-json '{"fast":20}'] \
         [--stop-loss-pct 3] [--cooldown-bars 6] \
         [--resamples 1000] [--seed 42] [--out significance.md]
 """
@@ -45,7 +45,7 @@ from app.services.protections import DEFAULT_STOPLOSS_GUARD
 INITIAL_CASH = Decimal("1000")
 DEFAULT_FEE_BPS = 10
 DEFAULT_SLIPPAGE_BPS = 5
-DEFAULT_SYMBOL = "BTC/USD"
+DEFAULT_SYMBOL = "BTC/USDT"
 DEFAULT_HORIZON = "mid"
 
 
@@ -159,7 +159,21 @@ async def _run(args: argparse.Namespace, out_path: Path) -> int:
         fee_bps, slippage_bps = await _costs(session)
         dataset = await _latest_dataset(session, args.symbol)
         if dataset is None:
-            raise RuntimeError(f"no 1h dataset for {args.symbol}")
+            symbols_with_data = (
+                (
+                    await session.execute(
+                        select(MarketDataset.symbol)
+                        .where(MarketDataset.timeframe == "1h")
+                        .distinct()
+                        .order_by(MarketDataset.symbol)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            raise RuntimeError(
+                f"no 1h dataset for {args.symbol!r} — available: {', '.join(symbols_with_data) or 'none'}"
+            )
         bars = await load_bars(session, dataset.id)
 
     strategy = strategies.build(code, "1.0.0", params)
