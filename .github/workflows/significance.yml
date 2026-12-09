@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       symbol:
-        description: "Symbol to test (e.g. BTC/USD)"
+        description: "Symbol to test (e.g. BTC/USDT)"
         required: false
-        default: "BTC/USD"
+        default: "BTC/USDT"
       horizon:
         description: "Horizon probe key from HORIZON_PROBES (e.g. mid)"
         required: false
