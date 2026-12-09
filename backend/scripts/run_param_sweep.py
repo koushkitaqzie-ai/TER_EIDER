@@ -304,7 +304,7 @@ async def _run(out_path: Path) -> int:
             dataset = (
                 await session.execute(
                     select(MarketDataset)
-                    .where(MarketDataset.symbol == symbol)
+                    .where(MarketDataset.symbol == symbol, MarketDataset.timeframe == "1h")
                     .order_by(
                         MarketDataset.last_ts.desc().nullslast(),
                         MarketDataset.updated_at.desc(),

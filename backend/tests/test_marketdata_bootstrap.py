@@ -95,9 +95,10 @@ async def test_bootstrap_creates_dataset_backfill_and_tail_idempotently(test_eng
         await session.commit()
 
     stats = await marketdata_bootstrap.ensure_watchlist_market_data(factory)
-    assert stats["datasets"] == 1
-    assert stats["backfills"] == 1
-    assert stats["tails"] == 1
+    # every watchlist series gets a 1h dataset AND a deep 1d twin (Issue #33)
+    assert stats["datasets"] == 2
+    assert stats["backfills"] == 2
+    assert stats["tails"] == 2
     assert stats["sync_jobs"] == 1  # the other default symbols still need instruments
 
     again = await marketdata_bootstrap.ensure_watchlist_market_data(factory)
@@ -106,24 +107,51 @@ async def test_bootstrap_creates_dataset_backfill_and_tail_idempotently(test_eng
     assert again["tails"] == 0
 
     async with factory() as session:
-        dataset = (await session.execute(select(MarketDataset))).scalar_one()
-        assert dataset.timeframe == "1h"
-        assert dataset.name == "wl-btc-usdt-1h"
-        backfill = (
-            await session.execute(select(IngestJob).where(IngestJob.kind == IngestKind.BACKFILL.value))
+        dataset = (
+            await session.execute(select(MarketDataset).where(MarketDataset.timeframe == "1h"))
         ).scalar_one()
-        assert backfill.dataset_id == dataset.id
+        assert dataset.name == "wl-btc-usdt-1h"
+        daily = (
+            await session.execute(select(MarketDataset).where(MarketDataset.timeframe == "1d"))
+        ).scalar_one()
+        assert daily.name == "wl-btc-usdt-1d"
+        backfill = (
+            await session.execute(
+                select(IngestJob).where(
+                    IngestJob.kind == IngestKind.BACKFILL.value,
+                    IngestJob.dataset_id == dataset.id,
+                )
+            )
+        ).scalar_one()
         assert backfill.instrument_id is not None
         assert backfill.range_start is not None
-        # The initial history must reach two years into the past.
+        # The deep range sits inside kraken's servable window: two years
+        # capped at the single-request maximum (Issue #33 clamp).
+        target = marketdata_bootstrap.target_backfill_bars("kraken", "1h")
         age = datetime.now(UTC) - backfill.range_start
-        assert age >= timedelta(days=730) - timedelta(hours=1)
+        assert abs(age - timedelta(hours=target)) < timedelta(hours=2)
+        assert age < timedelta(days=31)
         assert backfill.cursor_ts is not None
-        assert backfill.max_batches_per_run >= 36  # one claim covers all ~2y
-        tail = (
-            await session.execute(select(IngestJob).where(IngestJob.kind == IngestKind.TAIL.value))
+        assert backfill.max_batches_per_run >= 36
+        daily_backfill = (
+            await session.execute(
+                select(IngestJob).where(
+                    IngestJob.kind == IngestKind.BACKFILL.value,
+                    IngestJob.dataset_id == daily.id,
+                )
+            )
         ).scalar_one()
-        assert tail.dataset_id == dataset.id
+        daily_target = marketdata_bootstrap.target_backfill_bars("kraken", "1d")
+        daily_age = datetime.now(UTC) - daily_backfill.range_start
+        assert abs(daily_age - timedelta(days=daily_target)) < timedelta(hours=2)
+        tail = (
+            await session.execute(
+                select(IngestJob).where(
+                    IngestJob.kind == IngestKind.TAIL.value,
+                    IngestJob.dataset_id == dataset.id,
+                )
+            )
+        ).scalar_one()
         assert tail.status == IngestStatus.PENDING.value
 
 
@@ -164,9 +192,11 @@ async def test_bootstrap_skips_backfill_when_history_is_deep(test_engine) -> Non
 
     stats = await marketdata_bootstrap.ensure_watchlist_market_data(factory)
 
-    assert stats["datasets"] == 0
-    assert stats["backfills"] == 0  # the full two-year history is already there
-    assert stats["tails"] == 1  # but the series still needs a live tail
+    # the seeded 1h series is deep enough -> no 1h jobs; the fresh 1d twin
+    # still needs its dataset, deep backfill, and tail.
+    assert stats["datasets"] == 1
+    assert stats["backfills"] == 1
+    assert stats["tails"] == 2
 
 
 async def test_bootstrap_backfills_datasets_linked_to_active_plans(test_engine) -> None:
@@ -321,7 +351,8 @@ async def test_bootstrap_revives_failed_jobs_in_place(test_engine) -> None:
             )
             session.add(dataset)
             await session.flush()
-            deep_start = now - timedelta(seconds=3600 * marketdata_bootstrap.BACKFILL_BARS)
+            target = marketdata_bootstrap.target_backfill_bars("kraken", "1h")
+            deep_start = now - timedelta(seconds=3600 * target)
             session.add(
                 IngestJob(
                     user_id=owner.id,
@@ -351,12 +382,14 @@ async def test_bootstrap_revives_failed_jobs_in_place(test_engine) -> None:
 
     stats = await marketdata_bootstrap.ensure_watchlist_market_data(factory)
     assert stats["sync_jobs"] == 1  # revived (counted), not re-inserted
-    assert stats["backfills"] == 1
-    assert stats["tails"] == 1
+    # 1h failed jobs revived + fresh 1d twin backfill/tail enqueued
+    assert stats["backfills"] == 2
+    assert stats["tails"] == 2
 
     async with factory() as session:
         jobs = list((await session.execute(select(IngestJob))).scalars())
-        assert len(jobs) == 3  # one row per slot — no duplicates
+        # 2 revived 1h rows + 1 sync + 2 new 1d rows
+        assert len(jobs) == 5  # one row per slot — no duplicates
         for job in jobs:
             assert job.status == IngestStatus.PENDING.value
             assert job.attempts == 0

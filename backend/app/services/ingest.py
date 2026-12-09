@@ -42,6 +42,29 @@ def next_bar_due(timeframe: str, now: datetime | None = None) -> datetime:
     return datetime.fromtimestamp(close + CLOSE_GRACE_SECONDS + 2, tz=UTC)
 
 
+def response_clamped(
+    raw_count: int,
+    max_candles: int,
+    first_ts: datetime | None,
+    cursor: datetime | None,
+    step_seconds: int,
+) -> bool:
+    """True when the exchange ignored our `since` and clamped to the recent
+    window (kraken-style 720-candle clamp, Issue #33).
+
+    Trip only on the clamp signature: a FULL-window response whose first
+    candle starts far after the requested cursor. A short response means
+    the exchange gave everything it has (e.g. a newly listed pair), so the
+    cursor may legitimately jump to the listing date.
+    """
+    if cursor is None or first_ts is None or max_candles <= 0 or step_seconds <= 0:
+        return False
+    if raw_count < max_candles:
+        return False
+    skipped_bars = (first_ts - cursor).total_seconds() / step_seconds
+    return skipped_bars > max_candles / 2
+
+
 async def _write_candles(session, dataset, candles, job_id):
     if not candles:
         return 0, 0, 0
@@ -269,6 +292,24 @@ async def run_job(session_factory, job_id: uuid.UUID):
 
             raw = await adapter.fetch_candles(instrument.symbol_external, timeframe, cursor, end)
             closed = drop_unclosed(dedupe_in_batch(raw, exchange), timeframe, now)
+
+            if closed and response_clamped(
+                len(raw),
+                adapter.capabilities.max_candles_per_request,
+                closed[0].ts,
+                cursor,
+                step,
+            ):
+                # Fail loudly instead of advancing the cursor over the hole
+                # and reporting a fake COMPLETED (the silent 2y gap).
+                skipped = int((closed[0].ts - cursor).total_seconds() // step)
+                status = IngestStatus.FAILED
+                error = (
+                    f"response starts at {closed[0].ts.isoformat()} but "
+                    f"{cursor.isoformat()} was requested ({skipped} bars skipped): "
+                    "exchange appears to ignore `since` for this range"
+                )
+                break
 
             async with session_factory() as session:
                 async with session.begin():

@@ -31,6 +31,7 @@ from app.models.bot import WatchlistItem
 from app.models.feed import ExchangeInstrument, IngestJob
 from app.models.live import PaperPlan, PaperPlanLeg
 from app.models.market import MarketDataset
+from app.services.exchange import registry
 
 # The scanner reads the newest 120 candles and the hungriest probe warms up on
 # 56 bars; anything at or above REQUIRED_BARS satisfies every horizon.
@@ -38,6 +39,26 @@ REQUIRED_BARS = 120
 # Initial depth: two years of 1h candles (365 * 2 * 24), downloaded once per
 # dataset and then kept growing by the self-requeueing tail job.
 BACKFILL_BARS = 365 * 2 * 24
+
+
+def target_backfill_bars(exchange_code: str, timeframe: str) -> int:
+    """Depth worth requesting for one dataset: two years of bars, capped at
+    what a single request window can actually serve.
+
+    Kraken-style exchanges clamp `since` to the last
+    `max_candles_per_request` candles (Issue #33 probe: 1h gets 30 days,
+    1d gets ~2 years), so asking deeper only produces a silently skipped
+    range. One target formula for the enqueue guard, the deep range, and
+    the ingest-state report keeps them consistent.
+    """
+    step = TIMEFRAME_SECONDS.get(timeframe)
+    if step is None:
+        return 0
+    two_years = int(2 * 365 * 86400 / step)
+    cap = registry.get(exchange_code).capabilities.max_candles_per_request
+    return max(min(two_years, cap - 5), 1)
+
+
 TARGET_TIMEFRAME = "1h"
 
 _SYNC_PRIORITY = 1
@@ -141,8 +162,9 @@ async def _ensure_series_jobs(
     if step is None:
         return
 
-    deep_start = now - timedelta(seconds=step * BACKFILL_BARS)
-    if (dataset.row_count or 0) < BACKFILL_BARS:
+    target = target_backfill_bars(dataset.exchange_code, dataset.timeframe)
+    deep_start = now - timedelta(seconds=step * target)
+    if target > 0 and (dataset.row_count or 0) < target:
         deep = await _latest_deep_backfill(session, dataset.id, deep_start)
         if deep is None:
             session.add(
@@ -271,6 +293,7 @@ async def ensure_watchlist_market_data(
                         .where(
                             MarketDataset.exchange_code == item.exchange_code,
                             MarketDataset.symbol == item.symbol,
+                            MarketDataset.timeframe == TARGET_TIMEFRAME,
                         )
                         .order_by(
                             MarketDataset.last_ts.desc().nullslast(),
@@ -300,6 +323,49 @@ async def ensure_watchlist_market_data(
                     session,
                     user_id=owner.id,
                     dataset=dataset,
+                    instrument=instrument,
+                    now=now,
+                    stats=stats,
+                )
+
+                # Deep daily twin: kraken serves ~2 years of 1d inside one
+                # request window (Issue #33 probe), so long/mid research
+                # gets real depth while 1h stays at its servable window.
+                daily = (
+                    await session.execute(
+                        select(MarketDataset)
+                        .where(
+                            MarketDataset.exchange_code == item.exchange_code,
+                            MarketDataset.symbol == item.symbol,
+                            MarketDataset.timeframe == "1d",
+                        )
+                        .order_by(
+                            MarketDataset.last_ts.desc().nullslast(),
+                            MarketDataset.updated_at.desc(),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if daily is None:
+                    daily = MarketDataset(
+                        user_id=owner.id,
+                        name=f"wl-{item.symbol.replace('/', '-').lower()}-1d"[:64],
+                        exchange_code=item.exchange_code,
+                        symbol=item.symbol,
+                        base_asset=item.base_asset,
+                        quote_asset=item.quote_asset,
+                        timeframe="1d",
+                        source=f"{item.exchange_code}:public",
+                        instrument_id=instrument.id,
+                        checksum=hashlib.sha256(b"").hexdigest(),
+                    )
+                    session.add(daily)
+                    await session.flush()
+                    stats["datasets"] += 1
+                await _ensure_series_jobs(
+                    session,
+                    user_id=owner.id,
+                    dataset=daily,
                     instrument=instrument,
                     now=now,
                     stats=stats,

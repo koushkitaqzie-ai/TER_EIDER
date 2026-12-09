@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.constants import TIMEFRAME_SECONDS, IngestKind, IngestStatus
 from app.models.feed import IngestBatch, IngestJob
 from app.models.market import MarketCandle, MarketDataset
-from app.services.marketdata_bootstrap import BACKFILL_BARS
+from app.services.marketdata_bootstrap import target_backfill_bars
 
 DEEP_SLACK = timedelta(hours=1)  # tolerance when matching "deep" range_start
 
@@ -94,8 +94,7 @@ async def _collect() -> tuple[list[dict], list[dict], list[dict]]:
             )
         ).all()
         for dataset, first_ts, last_ts, candle_count in rows:
-            step = TIMEFRAME_SECONDS.get(dataset.timeframe)
-            expected = BACKFILL_BARS if step else 0
+            expected = target_backfill_bars(dataset.exchange_code, dataset.timeframe)
             datasets.append(
                 {
                     "id": str(dataset.id),
@@ -117,12 +116,14 @@ async def _collect() -> tuple[list[dict], list[dict], list[dict]]:
         for job in job_rows:
             is_deep = False
             if job.range_start is not None and job.kind == IngestKind.BACKFILL.value:
-                step = TIMEFRAME_SECONDS.get(
-                    "1h"  # depth check only matters for the deep (1h) backfill
-                )
-                if step:
-                    deep_start = now - timedelta(seconds=step * BACKFILL_BARS)
-                    is_deep = job.range_start <= deep_start + DEEP_SLACK
+                # A deep job reaches back to its dataset's target depth.
+                for d in datasets:
+                    if d["id"] == str(job.dataset_id):
+                        step = TIMEFRAME_SECONDS.get(d["timeframe"])
+                        if step and d["expected"]:
+                            deep_start = now - timedelta(seconds=step * d["expected"])
+                            is_deep = job.range_start <= deep_start + DEEP_SLACK
+                        break
             jobs.append(
                 {
                     "id": str(job.id),
@@ -179,7 +180,8 @@ def render(datasets: list[dict], jobs: list[dict], batches: list[dict] | None = 
         "# Ingest state report",
         "",
         f"- Generated: `{now:%Y-%m-%d %H:%M} UTC` (read-only diagnostics)",
-        f"- Deep-backfill target: `{BACKFILL_BARS}` bars of 1h (~2 years)",
+        "- Deep-backfill target: 2 years of bars, capped at the exchange's "
+        "single-window maximum (kraken clamp, Issue #33)",
         "",
         "## Bar depth",
         "",
