@@ -225,11 +225,10 @@ def alert_quick_actions_kb(alert_id: str, plan_id: str | None = None) -> dict[st
     return kb([row1, row2])
 
 
-def settings_menu_kb(report_5m_mode: str) -> dict[str, Any]:
-    mode_lbl = "همیشه هر ۵ دقیقه" if report_5m_mode == "always" else "فقط هنگام سیگنال/تغییر"
+def settings_menu_kb(_report_5m_mode: str) -> dict[str, Any]:
     return kb(
         [
-            [(f"⏱ گزارش ۵ دقیقه‌ای: {mode_lbl}", "st:toggle_5m")],
+            [("⏱️ تنظیمات گزارش دوره‌ای / ۵ دقیقه‌ای", "st:report")],
             [("🕐 تاریخ / منطقه زمانی نمایش", "tz:menu")],
             [("🚨 وضعیت هشدارهای بحرانی", "st:alerts")],
             [("🔄 ریست کیف پول آزمایشی", "wal:ask")],
@@ -256,6 +255,36 @@ def settings_datetime_kb(display_tz: str) -> dict[str, Any]:
             [opt("فقط UTC", "utc")],
             [opt("فقط تهران (Asia/Tehran)", "tehran")],
             [opt("هر دو (UTC و تهران کنار هم)", "both")],
+            [("⬅️ بازگشت به تنظیمات", "nav:settings")],
+        ]
+    )
+
+
+def settings_report_kb(state: Any) -> dict[str, Any]:
+    """Periodic-report submenu: send mode, pause/resume, interval, loop start,
+    four content options (✅ on the active one), reset and back to settings.
+
+    Every control is an explicit callback (Rule 6); the back row returns to
+    the parent settings menu via nav:settings through _reply_or_edit.
+    """
+
+    def opt(label: str, mode: str) -> tuple[str, str]:
+        mark = "✅ " if state.report_content == mode else ""
+        return (f"{mark}{label}", f"st:report:content:{mode}")
+
+    mode_lbl = "ارسال دوره‌ای" if state.report_5m_mode == "always" else "فقط هنگام سیگنال/تغییر"
+    pause_lbl = "▶️ ادامه ارسال گزارش" if state.report_paused else "⏸ توقف گزارش"
+    return kb(
+        [
+            [(f"🔄 حالت ارسال: {mode_lbl}", "st:report:mode")],
+            [(pause_lbl, "st:report:pause")],
+            [(f"⏱ بازه: {state.report_interval_minutes} دقیقه", "st:report:interval")],
+            [(f"🕐 ساعت شروع حلقه: {state.report_start_time} UTC", "st:report:start")],
+            [opt("همهٔ سیگنال‌ها (وضعیت فعلی)", "all_signals")],
+            [opt("فقط سیگنال‌های جدید", "new_signals")],
+            [opt("فقط گزارش خلاصهٔ ترید", "trades")],
+            [opt("تغییرات/هشدارها/خطاها", "events")],
+            [("♻️ بازنشانی پیش‌فرض", "st:report:reset")],
             [("⬅️ بازگشت به تنظیمات", "nav:settings")],
         ]
     )

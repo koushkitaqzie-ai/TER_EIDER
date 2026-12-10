@@ -7,6 +7,7 @@ Rule 19: All dynamic text is escaped with `html.escape` before Telegram HTML sen
 """
 
 import html
+import re
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
 from zoneinfo import ZoneInfo
@@ -17,6 +18,19 @@ from app.core.decimals import ZERO
 # candle timestamps remain UTC by contract (fmt_ts never changes storage).
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 DISPLAY_TZ_MODES: tuple[str, ...] = ("utc", "tehran", "both")
+
+# Content options for the periodic (5m) report — Telegram menu labels.
+REPORT_CONTENT_LABELS: dict[str, str] = {
+    "all_signals": "همهٔ سیگنال‌ها (وضعیت فعلی)",
+    "new_signals": "فقط سیگنال‌های جدید",
+    "trades": "فقط گزارش خلاصهٔ ترید",
+    "events": "تغییرات، هشدارها و خطاها (بدون پیام تکراری در سکوت)",
+}
+REPORT_CONTENT_MODES: tuple[str, ...] = tuple(REPORT_CONTENT_LABELS)
+
+# Valid periodic-report interval range, in minutes (1 min .. 1 week).
+REPORT_INTERVAL_MIN: int = 1
+REPORT_INTERVAL_MAX: int = 10080
 _DISPLAY_TZ_LABELS: dict[str, str] = {
     "utc": "فقط UTC",
     "tehran": "فقط تهران (Asia/Tehran)",
@@ -144,3 +158,54 @@ def horizon_label(code: str | None) -> str:
 
 def plan_status_label(status: str) -> str:
     return PLAN_STATUS_FA.get(status, esc(status))
+
+
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def fmt_interval_fa(minutes: int) -> str:
+    """Human-readable Persian label for a report interval in minutes."""
+    minutes = int(minutes)
+    if minutes < 60:
+        return f"هر {str(minutes).translate(_FA_DIGITS)} دقیقه"
+    if minutes < 1440:
+        hours, mins = divmod(minutes, 60)
+        label = f"هر {str(hours).translate(_FA_DIGITS)} ساعت"
+        if mins:
+            label += f" و {str(mins).translate(_FA_DIGITS)} دقیقه"
+        return label
+    days, rest = divmod(minutes, 1440)
+    hours = rest // 60
+    label = f"هر {str(days).translate(_FA_DIGITS)} روز"
+    if hours:
+        label += f" و {str(hours).translate(_FA_DIGITS)} ساعت"
+    return label
+
+
+def parse_report_interval(text: str) -> int | None:
+    """Parse a typed report interval: whole minutes within 1..10080."""
+    stripped = text.strip()
+    if not stripped.isdigit():
+        return None
+    value = int(stripped)
+    if not (REPORT_INTERVAL_MIN <= value <= REPORT_INTERVAL_MAX):
+        return None
+    return value
+
+
+def parse_report_start(text: str) -> str | None:
+    """Parse a typed loop-start time to canonical ``HH:MM`` (24h, 00:00-23:59).
+
+    Accepts ``HH:MM`` (also a single-digit hour, e.g. ``9:05``) and a bare
+    hour (``16`` -> ``16:00``, ``4`` -> ``04:00``) so the menu can show the
+    exact chosen hour and remove any morning/afternoon ambiguity.
+    """
+    stripped = text.strip()
+    match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", stripped)
+    if match:
+        return f"{int(match.group(1)):02d}:{match.group(2)}"
+    if stripped.isdigit() and len(stripped) <= 2:
+        hour = int(stripped)
+        if 0 <= hour <= 23:
+            return f"{hour:02d}:00"
+    return None

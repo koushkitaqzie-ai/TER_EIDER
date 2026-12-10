@@ -491,10 +491,28 @@ def render_5m_scan_report(
     has_signal: bool,
     *,
     compact_when_idle: bool = True,
+    only_actionable: bool = False,
     now: datetime | None = None,
     display_tz: str = "utc",
 ) -> str:
     now = now or datetime.now(UTC)
+    if only_actionable:
+        # "فقط سیگنال‌های جدید" content: rows/horizons without a BUY/SELL
+        # signal are omitted entirely — silence when nothing actionable.
+        actionable = [r for r in rows if any(h.signal in {"BUY", "SELL"} for h in r.horizons)]
+        lines = [f"🔔 <b>سیگنال‌های جدید دیده‌بان</b>\n🕒 {fmt_ts(now, tz_mode=display_tz)}\n"]
+        badge_map = {"BUY": "🟢 خرید (BUY)", "SELL": "🔴 فروش (SELL)"}
+        for r in actionable:
+            p_txt = fmt_decimal(r.last_price, r.tick_size) if r.last_price is not None else "—"
+            lines.append(f"🔹 <b>{esc(r.symbol)}</b> | قیمت: <code>{esc(p_txt)}</code>")
+            for h in r.horizons:
+                if h.signal not in badge_map:
+                    continue
+                lines.append(
+                    f"  • {esc(h.horizon)}: {badge_map[h.signal]} "
+                    f"(استراتژی: <code>{esc(h.strategy_code)}</code>)"
+                )
+        return "\n".join(lines)
     if compact_when_idle and not has_signal:
         syms = "، ".join(esc(r.symbol.split("/")[0]) for r in rows) or "بدون ارز فعال"
         rejected_notes: list[str] = []
@@ -532,6 +550,66 @@ def render_5m_scan_report(
                 lines.append(f"  • {esc(h.horizon)}: {b_txt} (استراتژی: <code>{esc(h.strategy_code)}</code>)")
             else:
                 lines.append(f"  • {esc(h.horizon)}: {b_txt}")
+    return "\n".join(lines)
+
+
+def render_trade_summary_report(
+    trades: list[TradeEntry],
+    snap: PerformanceSnapshot,
+    *,
+    now: datetime | None = None,
+    display_tz: str = "utc",
+) -> str:
+    """\"فقط گزارش خلاصهٔ ترید\" content: compact equity + last trades (PAPER)."""
+    now = now or datetime.now(UTC)
+    q = esc(snap.quote_asset)
+    lines = [
+        f"🧾 <b>خلاصهٔ معاملات (PAPER)</b> — {fmt_ts(now, tz_mode=display_tz)}",
+        (
+            f"💎 سرمایه کل: <code>{fmt_decimal(snap.current_equity)}</code> {q} | "
+            f"سود/زیان خالص: <code>{fmt_decimal(snap.net_pnl, signed=True)}</code> {q}"
+        ),
+        (
+            f"📈 معاملات بسته‌شده: <code>{snap.closed_round_trips}</code> | "
+            f"برد: <code>{snap.winning_round_trips}</code>"
+        ),
+        "",
+        "آخرین معاملات:",
+    ]
+    if not trades:
+        lines.append("• معامله‌ای ثبت نشده است.")
+    for t in trades[:8]:
+        pnl = (
+            f" | PnL <code>{fmt_decimal(t.realized_pnl, signed=True)}</code>"
+            if t.realized_pnl is not None
+            else ""
+        )
+        lines.append(
+            f"• <code>{fmt_ts(t.filled_at, tz_mode=display_tz)}</code> "
+            f"{esc(t.side)} <b>{esc(t.symbol)}</b>{pnl}"
+        )
+    return "\n".join(lines)
+
+
+def render_events_report(
+    events: list[tuple[datetime, str]],
+    *,
+    now: datetime | None = None,
+    display_tz: str = "utc",
+) -> str:
+    """\"تغییرات، هشدارها و خطاها\" content.
+
+    `events` are ``(timestamp, html_fragment)`` pairs produced by the caller
+    (already HTML-escaped); the monitor only enqueues this text when the list
+    is non-empty, so silence produces no duplicate message.
+    """
+    now = now or datetime.now(UTC)
+    lines = [
+        f"🔔 <b>تغییرات، هشدارها و خطاها</b> — {fmt_ts(now, tz_mode=display_tz)}",
+        "",
+    ]
+    for ts, fragment in events:
+        lines.append(f"• <code>{fmt_ts(ts, tz_mode=display_tz)}</code> — {fragment}")
     return "\n".join(lines)
 
 

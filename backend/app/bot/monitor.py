@@ -13,11 +13,12 @@ Responsibilities:
 
 import hashlib
 import logging
-from datetime import UTC, datetime
+import re
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -354,9 +355,92 @@ async def collect_daily_equity_marks(
     return queued
 
 
-def current_5m_slot(now: datetime) -> datetime:
-    epoch = int(now.timestamp())
-    return datetime.fromtimestamp(epoch - (epoch % 300), tz=UTC)
+def report_slot(now: datetime, interval_minutes: int, start_time: str) -> datetime:
+    """Most recent periodic-report boundary at or before `now` (UTC).
+
+    Boundaries = anchor + k * interval where the anchor is the latest
+    occurrence of the chat's `start_time` (HH:MM, UTC) not after `now`.
+    Defaults (interval=5 minutes, start=00:00) reproduce the historical
+    5-minute grid exactly — 00:00 UTC is epoch-aligned — so existing chats
+    keep their cadence after this setting ships.
+
+    REPORT-ONLY: this schedules Telegram messages; it never changes engine
+    or candle time (UTC by contract), the trading cycle, guards or PAPER
+    execution. The menu renders a Tehran conversion per chat preference.
+    """
+    interval_seconds = max(1, min(int(interval_minutes), 10080)) * 60
+    try:
+        hour_s, minute_s = str(start_time).split(":")
+        hour, minute = int(hour_s), int(minute_s)
+    except (ValueError, AttributeError):
+        hour, minute = 0, 0
+    anchor = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if anchor > now:
+        anchor -= timedelta(days=1)
+    elapsed = int((now - anchor).total_seconds())
+    return anchor + timedelta(seconds=(elapsed // interval_seconds) * interval_seconds)
+
+
+async def _report_events(
+    session: AsyncSession, since: datetime, until: datetime
+) -> list[tuple[datetime, str]]:
+    """Trade changes / critical alerts / errors in the window `(since, until]`.
+
+    The upper bound is the due slot itself, so an event is reported by
+    exactly one window — never twice. Feeds the "events" content: the caller
+    enqueues only when the list is non-empty, so silence never produces a
+    duplicate message.
+    """
+    decisions = (
+        (
+            await session.execute(
+                select(DecisionRecord)
+                .where(
+                    DecisionRecord.created_at > since,
+                    DecisionRecord.created_at <= until,
+                    or_(
+                        DecisionRecord.outcome.in_(("rejected", "blocked")),
+                        DecisionRecord.kind.in_(("stop_loss", "take_profit")),
+                    ),
+                )
+                .order_by(DecisionRecord.created_at.desc())
+                .limit(8)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    alerts = (
+        (
+            await session.execute(
+                select(SentAlert)
+                .where(
+                    SentAlert.created_at > since,
+                    SentAlert.created_at <= until,
+                    SentAlert.category.in_(("critical", "error")),
+                )
+                .order_by(SentAlert.created_at.desc())
+                .limit(8)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    events: list[tuple[datetime, str]] = []
+    for d in decisions:
+        payload = d.payload or {}
+        symbol = str(payload.get("symbol") or "")
+        reason = str(payload.get("reason") or payload.get("signal") or "-")
+        title = f"تصمیم: {esc(str(d.kind))} → {esc(str(d.outcome))}"
+        if symbol:
+            title += f" ({esc(symbol)})"
+        events.append((d.created_at, f"{title}: <code>{esc(reason)}</code>"))
+    for a in alerts:
+        plain = re.sub(r"<[^>]+>", " ", a.text_body or "")
+        plain = " ".join(plain.split())[:120]
+        events.append((a.created_at, f"هشدار {esc(a.category)}: {esc(plain)}"))
+    events.sort(key=lambda item: item[0], reverse=True)
+    return events[:10]
 
 
 async def collect_5m_watchlist_report(
@@ -365,46 +449,124 @@ async def collect_5m_watchlist_report(
     *,
     now: datetime | None = None,
 ) -> int:
+    """Enqueue the periodic (default 5-minute, now configurable) watchlist report.
+
+    Per chat the schedule is `report_slot()` (interval + HH:MM loop start),
+    the message body is `state.report_content` (all signals / only new BUY-SELL
+    signals / trade summary / change-alert-error events with no duplicate in
+    silence) and `report_5m_mode == 'signals_only'` filters sends on top.
+    `report_paused` freezes the schedule (the resume path re-anchors).
+
+    REPORT-ONLY by contract: writes only `live_window_state` report fields and
+    the `sent_alerts` outbox — never the trading cycle, candle ingestion,
+    guards or PAPER execution. A gated slot still advances `last_5m_slot`
+    (dedupe `scan5m:<slot>`) so it can never re-fire; interval / loop-start /
+    pause changes re-anchor (`last_5m_slot=None`) so no burst is ever sent.
+    """
     now = now or datetime.now(UTC)
-    slot = current_5m_slot(now)
     queued = 0
 
-    due_chats: list[LiveWindowState] = []
+    # (state, previous slot, due slot): prev_slot is the "since" cutoff for
+    # events/new-trades content and where the schedule last fired.
+    due: list[tuple[LiveWindowState, datetime, datetime]] = []
     for chat_id in sorted(admin_ids):
         state = await ensure_chat_state(session, chat_id)
+        if state.report_paused:
+            continue
+        slot = report_slot(now, state.report_interval_minutes, state.report_start_time)
         if state.last_5m_slot is None:
-            # Clean initial boot: anchor `last_5m_slot` to current slot so the bot
-            # starts cleanly and sends on the next 5-minute boundary (Rule 10).
+            # Clean initial boot: anchor `last_5m_slot` to current slot so the
+            # bot starts cleanly and sends on the next boundary (Rule 10).
             state.last_5m_slot = slot
             continue
         if state.last_5m_slot < slot:
-            due_chats.append(state)
+            due.append((state, state.last_5m_slot, slot))
 
-    if not due_chats:
+    if not due:
         return 0
 
-    rows, has_signal = await reporter.scan_watchlist(session, now=now)
+    # Expensive work (scan / trades / performance) is computed at most once
+    # per tick and shared across chats; events are keyed by their cutoff.
+    scan_cache: list[tuple[list[reporter.WatchlistScanRow], bool]] = []
+    trades_cache: list[reporter.TradeEntry] | None = None
+    snap_cache: list[Any] = []
+    events_cache: dict[tuple[datetime, datetime], list[tuple[datetime, str]]] = {}
+
+    async def _scan() -> tuple[list[reporter.WatchlistScanRow], bool]:
+        if not scan_cache:
+            scan_cache.append(await reporter.scan_watchlist(session, now=now))
+        return scan_cache[0]
+
+    async def _trades() -> list[reporter.TradeEntry]:
+        nonlocal trades_cache
+        if trades_cache is None:
+            trades_cache = await reporter.fetch_trades(session, limit=10)
+        return trades_cache
+
+    async def _events(since: datetime, until: datetime) -> list[tuple[datetime, str]]:
+        key = (since, until)
+        if key not in events_cache:
+            events_cache[key] = await _report_events(session, since, until)
+        return events_cache[key]
+
     markup = keyboards.kb(
         [
             [("👁 مشاهده دیده‌بان", "wl:list"), ("⚡ بررسی مجدد", "wl:scan")],
         ]
     )
 
-    for state in due_chats:
+    for state, prev_slot, slot in due:
+        # Advance FIRST: a content/mode-gated skip still consumes the slot,
+        # so it can never re-fire later (Rule 10 preserved per chat).
         state.last_5m_slot = slot
-        if state.report_5m_mode == "signals_only" and not has_signal:
+        text: str | None = None
+        if state.report_content == "new_signals":
+            rows, has_signal = await _scan()
+            if has_signal:
+                text = reporter.render_5m_scan_report(
+                    rows,
+                    True,
+                    only_actionable=True,
+                    now=now,
+                    display_tz=state.display_tz,
+                )
+        elif state.report_content == "trades":
+            trades = await _trades()
+            # "always" = every boundary while any trade exists; "signals_only"
+            # = only when a new trade filled since the previous boundary.
+            if trades and (state.report_5m_mode == "always" or any(t.filled_at > prev_slot for t in trades)):
+                if not snap_cache:
+                    snap_cache.append(await reporter.compute_performance(session))
+                text = reporter.render_trade_summary_report(
+                    trades,
+                    snap_cache[0],
+                    now=now,
+                    display_tz=state.display_tz,
+                )
+        elif state.report_content == "events":
+            events = await _events(prev_slot, slot)
+            if events:
+                text = reporter.render_events_report(events, now=now, display_tz=state.display_tz)
+        else:
+            # all_signals (and any legacy/unknown value): historical behaviour.
+            rows, has_signal = await _scan()
+            if state.report_5m_mode == "signals_only" and not has_signal:
+                continue
+            # Render per chat so timestamps follow that chat's display preference.
+            text = reporter.render_5m_scan_report(
+                rows, has_signal, compact_when_idle=True, now=now, display_tz=state.display_tz
+            )
+        if text is None:
+            # Content/mode gate filtered this slot out: the slot already
+            # advanced above, so silence stays silence (no duplicate later).
             continue
-        # Render per chat so timestamps follow that chat's display preference.
-        full_text = reporter.render_5m_scan_report(
-            rows, has_signal, compact_when_idle=True, now=now, display_tz=state.display_tz
-        )
         dedupe = f"scan5m:{slot.isoformat()}"
         row = await enqueue_alert(
             session,
             chat_id=state.chat_id,
             dedupe_key=dedupe,
             category="watchlist_5m",
-            text_body=full_text,
+            text_body=text,
             reply_markup=markup,
         )
         if row is not None:

@@ -73,6 +73,16 @@ class LiveWindowState(Base, TimestampMixin):
     # bot messages ("utc" | "tehran" | "both"). Engine/DB/candle time stays UTC.
     display_tz: Mapped[str] = mapped_column(String(16), nullable=False, default="utc")
 
+    # Periodic-report scheduling + content (REPORT-ONLY: these never touch
+    # the trading cycle, candle ingestion, guards or PAPER execution).
+    # interval: 1..10080 minutes; start: HH:MM anchor of the loop in UTC
+    # (engine time is UTC by contract — the menu shows a Tehran conversion);
+    # content: all_signals | new_signals | trades | events.
+    report_interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    report_start_time: Mapped[str] = mapped_column(String(5), nullable=False, default="00:00")
+    report_content: Mapped[str] = mapped_column(String(24), nullable=False, default="all_signals")
+    report_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
     awaiting_input: Mapped[str | None] = mapped_column(String(32))
     pending_payload: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
 
