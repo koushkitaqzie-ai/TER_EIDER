@@ -94,6 +94,7 @@ async def _collect() -> dict:
                 "chat_id": st.chat_id,
                 "awaiting_input": st.awaiting_input,
                 "export_format": st.export_format,
+                "display_tz": st.display_tz,
                 "live_window": st.live_window_active,
                 "last_error_at": st.last_error_at,
                 "last_error": st.last_error_summary or "",
@@ -380,7 +381,8 @@ def render(data: dict) -> str:
         err = str(st["last_error"] or "-").replace("\n", " ")[:300]
         lines.append(
             f"- chat {st['chat_id']}: awaiting_input=`{st['awaiting_input'] or '-'}` "
-            f"format={st['export_format']} live_window={st['live_window']} | "
+            f"format={st['export_format']} display_tz={st.get('display_tz', 'utc')} "
+            f"live_window={st['live_window']} | "
             f"last_error_at={st['last_error_at'] or '-'} | {err}"
         )
     if not data.get("chat_states"):

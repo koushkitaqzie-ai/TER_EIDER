@@ -254,6 +254,9 @@ def test_all_keyboard_callbacks_are_uniquely_wired() -> None:
         keyboards.confirm_plan_action_kb("pause", str(dummy_plan.id)),
         keyboards.alert_quick_actions_kb(str(uuid.uuid4()), str(dummy_plan.id)),
         keyboards.settings_menu_kb("always"),
+        keyboards.settings_datetime_kb("utc"),
+        keyboards.settings_datetime_kb("tehran"),
+        keyboards.wallet_reset_confirm_kb(),
     ]
 
     for markup in sample_markups:

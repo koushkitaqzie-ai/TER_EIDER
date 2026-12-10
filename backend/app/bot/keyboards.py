@@ -230,10 +230,33 @@ def settings_menu_kb(report_5m_mode: str) -> dict[str, Any]:
     return kb(
         [
             [(f"⏱ گزارش ۵ دقیقه‌ای: {mode_lbl}", "st:toggle_5m")],
+            [("🕐 تاریخ / منطقه زمانی نمایش", "tz:menu")],
             [("🚨 وضعیت هشدارهای بحرانی", "st:alerts")],
             [("🔄 ریست کیف پول آزمایشی", "wal:ask")],
             [("🩺 سلامت اتصال و وضعیت ایمنی", "st:health")],
             [("🏠 بازگشت به منوی اصلی", "nav:main")],
+        ]
+    )
+
+
+def settings_datetime_kb(display_tz: str) -> dict[str, Any]:
+    """Date/timezone display submenu: three RENDER-only modes + back.
+
+    The active mode carries a ✅; every option is an explicit callback and the
+    back row returns to the parent settings menu via nav:settings
+    (rendered through the resilient _reply_or_edit layer).
+    """
+
+    def opt(label: str, mode: str) -> tuple[str, str]:
+        mark = "✅ " if display_tz == mode else ""
+        return (f"{mark}{label}", f"tz:set:{mode}")
+
+    return kb(
+        [
+            [opt("فقط UTC", "utc")],
+            [opt("فقط تهران (Asia/Tehran)", "tehran")],
+            [opt("هر دو (UTC و تهران کنار هم)", "both")],
+            [("⬅️ بازگشت به تنظیمات", "nav:settings")],
         ]
     )
 

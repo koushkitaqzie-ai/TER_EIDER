@@ -64,7 +64,8 @@ class FakeTg:
 
 
 def _patch_render(monkeypatch) -> None:
-    async def _fake_render(session, now=None) -> str:
+    async def _fake_render(session, now=None, **_kwargs) -> str:
+        # **_kwargs absorbs display-only rendering options (display_tz).
         return "LIVE WINDOW CONTENT"
 
     monkeypatch.setattr(reporter, "render_live_window", _fake_render)
