@@ -110,7 +110,16 @@ async def execute(
 
     fee = notional * Decimal(account.taker_fee_bps) / BPS
     base = await _wallet(session, account.id, instrument.base_asset)
-    quote_wallet = await _wallet(session, account.id, instrument.quote_asset)
+    # PAPER 1:1 FX: a symbol quoted in USD (AVA/USD, PEPE/USD) settles its
+    # cash side in the account's own quote wallet (USDT), so a USDT-funded
+    # paper account can trade dollar pairs without minting a second pool of
+    # capital. Cash therefore lives in exactly one wallet; foreign-quote
+    # wallets are never funded, so equity (quote wallet + positions) can
+    # never double-count. USDT-quoted symbols are unaffected.
+    cash_asset = (
+        account.quote_asset if instrument.quote_asset != account.quote_asset else instrument.quote_asset
+    )
+    quote_wallet = await _wallet(session, account.id, cash_asset)
 
     if request.side is OrderSide.BUY:
         cost = notional + fee
@@ -121,7 +130,7 @@ async def execute(
             return order
         quote_wallet.available -= cost
         base.available += quantity
-        fee_asset = instrument.quote_asset
+        fee_asset = cash_asset
     else:
         if base.available < quantity:
             order.status = OrderStatus.REJECTED.value
@@ -130,7 +139,7 @@ async def execute(
             return order
         base.available -= quantity
         quote_wallet.available += notional - fee
-        fee_asset = instrument.quote_asset
+        fee_asset = cash_asset
 
     fill = Fill(
         order_id=order.id,
