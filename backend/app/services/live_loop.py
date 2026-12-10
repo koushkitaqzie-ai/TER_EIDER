@@ -140,8 +140,11 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
     # Average entry price per open long (derived from fills) — used by the
     # plan's hard stop-loss below. Skipped entirely while flat.
     avg_entries = await positions.open_avg_entries(session, account.id) if held else {}
-    # Entry-fill timestamps bound the trailing-stop high-water window.
-    entry_ts_by_symbol = await positions.open_entry_ts(session, account.id) if held else {}
+    # Entry-fill timestamps bound the trailing-stop high-water window; the
+    # entry order's plan_id tells us WHO owns each open position (shared
+    # account — see positions.strategy_exit_block).
+    entry_infos = await positions.open_entry_info(session, account.id) if held else {}
+    entry_ts_by_symbol = {symbol: info[0] for symbol, info in entry_infos.items()}
     # Latest hard-stop bar per symbol, for the re-entry cooldown below.
     recent_stops: dict[str, datetime] = {}
     # Losing hard stops per symbol as (age_bars, return_pct) — feeds the
@@ -314,6 +317,36 @@ async def run_cycle(session, plan: PaperPlan, now: datetime | None = None):
             continue
         counts["signals"] += 1
         if signal is Signal.EXIT and in_position:
+            # Horizon-aligned exit guard: a strategy exit may only fire for
+            # the plan that OPENED the position, and never on the very bar
+            # whose close produced the entry (14-second ATOM/USDT incident:
+            # another plan strategy-exited a fresh position 14s after the
+            # buy). Hard stop / take-profit bypass this — valid price
+            # conditions must always work.
+            entry_fill_ts, entry_plan_id = entry_infos.get(leg.symbol, (None, None))
+            entry_bar_ts = last_closed_bar_ts(plan.timeframe, entry_fill_ts) if entry_fill_ts else None
+            block = positions.strategy_exit_block(
+                entry_fill_ts=entry_fill_ts,
+                entry_plan_id=entry_plan_id,
+                current_plan_id=plan.id,
+                entry_bar_ts=entry_bar_ts,
+                evaluation_bar_ts=bar_ts,
+            )
+            if block is not None:
+                _record(
+                    session,
+                    plan,
+                    "exit",
+                    "blocked",
+                    block,
+                    {
+                        "symbol": leg.symbol,
+                        "bar_ts": bar_ts.isoformat(),
+                        "entry_fill": entry_fill_ts.isoformat() if entry_fill_ts else None,
+                        "entry_plan_id": str(entry_plan_id) if entry_plan_id else None,
+                    },
+                )
+                continue
             exits.append(leg)
             continue
         if signal is not Signal.ENTER_LONG or in_position:
@@ -519,4 +552,8 @@ async def _submit(
         stop_distance_pct=plan.stop_loss_pct,
         cluster_of=cluster_of,
     )
+    if order is not None:
+        # Attribution: which plan submitted this order. Entries use it to
+        # own their position (strategy-exit guard); sells record the seller.
+        order.plan_id = plan.id
     return order
