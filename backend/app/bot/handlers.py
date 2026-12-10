@@ -454,7 +454,12 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
             tg,
             ctx,
             body,
-            keyboards.kb([[("❌ انصراف", "input:cancel"), ("📋 فهرست ۲۰ ارز", "wl:base20:0")]]),
+            keyboards.kb(
+                [
+                    [("❌ انصراف", "input:cancel"), ("📋 فهرست ۲۰ ارز", "wl:base20:0")],
+                    [("⬅️ بازگشت به دیده‌بان", "nav:watch")],
+                ]
+            ),
             edit=True,
         )
 
@@ -772,7 +777,12 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
             tg,
             ctx,
             body,
-            keyboards.kb([[("❌ انصراف", "input:cancel")]]),
+            keyboards.kb(
+                [
+                    [("❌ انصراف", "input:cancel")],
+                    [("⬅️ بازگشت به خروجی‌ها", "nav:export")],
+                ]
+            ),
             edit=True,
         )
 
@@ -1104,7 +1114,12 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
             tg,
             ctx,
             body,
-            keyboards.kb([[("❌ انصراف", "input:cancel")]]),
+            keyboards.kb(
+                [
+                    [("❌ انصراف", "input:cancel")],
+                    [("⬅️ بازگشت به تنظیمات", "nav:settings")],
+                ]
+            ),
             edit=True,
         )
 
