@@ -124,6 +124,10 @@ def live_window_inline_kb() -> dict[str, Any]:
         [
             [("🔄 به‌روزرسانی آنی", "lv:refresh"), ("📤 خروجی زنده", "ex:live")],
             [("💰 وضعیت پلن‌ها", "pf:plans"), ("🏠 منوی اصلی", "nav:main")],
+            # Back to the parent menu of this window (Menu 2). Rendered by
+            # both cb_lv_open and the monitor refresh, so the button stays
+            # consistent; navigation travels via nav:live -> _reply_or_edit.
+            [("⬅️ بازگشت به منوی معاملات", "nav:live")],
         ]
     )
 
@@ -198,11 +202,14 @@ def plans_control_kb(plans: list[PaperPlan]) -> dict[str, Any]:
 
 
 def confirm_plan_action_kb(action: str, plan_id: str) -> dict[str, Any]:
+    # pl:cancel is the single path for declining AND returning: it renders
+    # the parent plans-control menu through _reply_or_edit (Rule 6: one
+    # button, one route — the label now says "back" explicitly).
     return kb(
         [
             [
                 ("✅ تأیید نهایی", f"pl:do:{action}:{plan_id}"),
-                ("❌ انصراف", "pl:cancel"),
+                ("⬅️ بازگشت (انصراف)", "pl:cancel"),
             ]
         ]
     )
@@ -232,8 +239,10 @@ def settings_menu_kb(report_5m_mode: str) -> dict[str, Any]:
 
 
 def wallet_reset_confirm_kb() -> dict[str, Any]:
+    # wal:cancel returns to the parent settings menu via _reply_or_edit;
+    # one button, one route (Rule 6), labelled as an explicit back.
     return kb(
         [
-            [("✅ تأیید نهایی ریست", "wal:do"), ("❌ انصراف", "wal:cancel")],
+            [("✅ تأیید نهایی ریست", "wal:do"), ("⬅️ بازگشت (انصراف)", "wal:cancel")],
         ]
     )
