@@ -81,6 +81,11 @@ class Order(Base, TimestampMixin):
     )
     environment: Mapped[str] = mapped_column(String(16), nullable=False)
     client_order_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Attribution: which paper plan submitted this order (None = legacy rows
+    # from before attribution existed). Plain UUID on purpose — no FK — so a
+    # fresh database (0001 create_all) and an upgraded one (0005 ALTER) stay
+    # schema-identical, and deleting a plan can never touch order history.
+    plan_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     order_type: Mapped[str] = mapped_column(String(8), nullable=False)
     quantity: Mapped[Decimal] = mapped_column(QTY, nullable=False)

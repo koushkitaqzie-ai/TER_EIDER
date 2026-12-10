@@ -12,7 +12,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import OrderSide
@@ -89,20 +89,57 @@ def stop_level(
     return base
 
 
-async def open_entry_ts(session: AsyncSession, account_id: UUID) -> dict[str, datetime]:
-    """Timestamp of the latest BUY fill per symbol (open longs' entry bar).
+async def open_entry_info(session: AsyncSession, account_id: UUID) -> dict[str, tuple[datetime, UUID | None]]:
+    """Latest BUY fill per symbol for open longs: `(filled_at, plan_id)`.
 
-    Used to bound the trailing-stop high-water window: only closes at or
-    after the entry fill may ratchet the peak.
+    `filled_at` bounds the trailing-stop high-water window (only closes at or
+    after the entry fill may ratchet the peak) and feeds the entry-bar exit
+    guard; `plan_id` is the attribution stamped on the entry order (None for
+    legacy rows) so run_cycle knows WHICH plan owns the position.
     """
     stmt = (
-        select(Instrument.symbol, func.max(Fill.filled_at))
+        select(Instrument.symbol, Fill.filled_at, Order.plan_id)
         .join(Order, Order.id == Fill.order_id)
         .join(Instrument, Instrument.id == Order.instrument_id)
         .where(Order.account_id == account_id, Order.side == OrderSide.BUY.value)
-        .group_by(Instrument.symbol)
+        .order_by(Instrument.symbol, Fill.filled_at.desc())
     )
-    return {symbol: ts for symbol, ts in (await session.execute(stmt)).all() if ts is not None}
+    info: dict[str, tuple[datetime, UUID | None]] = {}
+    for symbol, filled_at, plan_id in (await session.execute(stmt)).all():
+        if symbol not in info:
+            info[symbol] = (filled_at, plan_id)
+    return info
+
+
+def strategy_exit_block(
+    *,
+    entry_fill_ts: datetime | None,
+    entry_plan_id: UUID | None,
+    current_plan_id: UUID,
+    entry_bar_ts: datetime | None,
+    evaluation_bar_ts: datetime,
+) -> str | None:
+    """Why a strategy-driven EXIT must not fire right now (None = allowed).
+
+    - ``not_owner``: the open position was opened by ANOTHER plan. Positions
+      live on a shared per-owner account, so without this a fast plan can
+      strategy-exit a slow plan's position seconds after the entry (the
+      14-second ATOM/USDT incident). Each plan manages its own position at
+      its own horizon/cadence.
+    - ``entry_bar``: the entry was filled from THIS very bar's close — the
+      same data cannot both open and close the position. Also the safety net
+      for legacy entries stamped without a plan_id.
+
+    Hard stop and take-profit never pass through here: a valid price
+    condition must always be able to close a position, whoever evaluates it.
+    """
+    if entry_fill_ts is None:
+        return None
+    if entry_plan_id is not None and entry_plan_id != current_plan_id:
+        return "not_owner"
+    if entry_bar_ts is not None and entry_bar_ts >= evaluation_bar_ts:
+        return "entry_bar"
+    return None
 
 
 def stop_hit(

@@ -329,7 +329,11 @@ def render(data: dict) -> str:
         lines.append("| - | - | 0 |")
     lines += ["", "### Latest orders", ""]
     for order, symbol in data["recent_orders"]:
-        lines.append(f"- `{order.created_at:%m-%d %H:%M}` {symbol} {order.side} -> **{order.status}**")
+        plan_ref = str(order.plan_id)[:8] if order.plan_id else "-"
+        lines.append(
+            f"- `{order.created_at:%m-%d %H:%M}` {symbol} {order.side} -> **{order.status}** "
+            f"(plan={plan_ref})"
+        )
     if not data["recent_orders"]:
         lines.append("- none")
 
