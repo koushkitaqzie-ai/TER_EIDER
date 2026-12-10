@@ -69,6 +69,9 @@ class LiveWindowState(Base, TimestampMixin):
     instant_trade_alerts: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     report_5m_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="always")
     export_format: Mapped[str] = mapped_column(String(16), nullable=False, default="csv")
+    # Display-only time preference: how timestamps are RENDERED in this chat's
+    # bot messages ("utc" | "tehran" | "both"). Engine/DB/candle time stays UTC.
+    display_tz: Mapped[str] = mapped_column(String(16), nullable=False, default="utc")
 
     awaiting_input: Mapped[str | None] = mapped_column(String(32))
     pending_payload: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)

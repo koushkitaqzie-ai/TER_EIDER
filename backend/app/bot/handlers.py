@@ -28,7 +28,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot import keyboards, monitor, reporter, watchlist
 from app.bot.config import redact_secrets
-from app.bot.formatting import esc, fmt_decimal, fmt_ts, plan_status_label
+from app.bot.formatting import (
+    DISPLAY_TZ_MODES,
+    display_tz_label,
+    esc,
+    fmt_decimal,
+    fmt_ts,
+    plan_status_label,
+)
 from app.bot.telegram_client import TelegramClient, TelegramMessageResult, TelegramTransportError
 from app.core.constants import API_VERSION, LIVE_TRADING_SUPPORTED, PlanStatus
 from app.models.audit import AuditLog
@@ -434,8 +441,11 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
 
     @router.on_callback("wl:scan")
     async def cb_wl_scan(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str) -> None:
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
         rows, has_sig = await reporter.scan_watchlist(session)
-        report_html = reporter.render_5m_scan_report(rows, has_sig, compact_when_idle=False)
+        report_html = reporter.render_5m_scan_report(
+            rows, has_sig, compact_when_idle=False, display_tz=state.display_tz
+        )
         await _reply_or_edit(tg, ctx, report_html, keyboards.watch_menu_kb(), edit=True)
 
     @router.on_callback("wl:add_prompt")
@@ -562,7 +572,7 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
     async def cb_lv_open(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str) -> None:
         now = datetime.now(UTC)
         state = await _clear_input_mode(session, ctx.chat_id)
-        rendered = await reporter.render_live_window(session, now=now)
+        rendered = await reporter.render_live_window(session, now=now, display_tz=state.display_tz)
         msg_id = await _reply_or_edit(tg, ctx, rendered, keyboards.live_window_inline_kb(), edit=True)
         stable_lines = [ln for ln in rendered.splitlines() if not ln.startswith("🕒 آخرین بروزرسانی:")]
         state.live_message_id = msg_id
@@ -576,7 +586,7 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
     ) -> None:
         now = datetime.now(UTC)
         state = await monitor.ensure_chat_state(session, ctx.chat_id)
-        rendered = await reporter.render_live_window(session, now=now)
+        rendered = await reporter.render_live_window(session, now=now, display_tz=state.display_tz)
         target_msg_id = ctx.message_id or state.live_message_id
         res: TelegramMessageResult | None = None
         if target_msg_id is not None:
@@ -632,7 +642,7 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
                     f"حجم: <code>{fmt_decimal(t.quantity, t.qty_step)}</code> | "
                     f"کارمزد: <code>{fmt_decimal(t.fee_quantity, default_places='0.0001')}</code>"
                     f"{pnl_part}\n"
-                    f"   🕒 <code>{fmt_ts(t.filled_at)}</code>"
+                    f"   🕒 <code>{fmt_ts(t.filled_at, tz_mode=state.display_tz)}</code>"
                 )
         await _reply_or_edit(
             tg,
@@ -791,7 +801,7 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str
     ) -> None:
         state = await monitor.ensure_chat_state(session, ctx.chat_id)
-        report_html = await reporter.render_rejections_report(session)
+        report_html = await reporter.render_rejections_report(session, display_tz=state.display_tz)
         await _reply_or_edit(tg, ctx, report_html, keyboards.export_menu_kb(state.export_format), edit=True)
 
     # --- Menu 4: Profitability & Plan Control (Two-Step Confirmed) ---
@@ -820,14 +830,16 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
 
     @router.on_callback("pf:plans")
     async def cb_pf_plans(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str) -> None:
-        text_html, plans = await reporter.render_plans_status(session)
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        text_html, plans = await reporter.render_plans_status(session, display_tz=state.display_tz)
         await _reply_or_edit(tg, ctx, text_html, keyboards.plans_control_kb(plans), edit=True)
 
     @router.on_callback("pf:control")
     async def cb_pf_control(
         session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str
     ) -> None:
-        text_html, plans = await reporter.render_plans_status(session)
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        text_html, plans = await reporter.render_plans_status(session, display_tz=state.display_tz)
         header = (
             "🛡 <b>کنترل ایمن پلن‌ها (نیازمند تأیید دو مرحله‌ای)</b>\n"
             "هر تغییر وضعیت با قفل اتمیک پایگاه‌داده و ثبت در AuditLog انجام می‌شود.\n\n"
@@ -946,7 +958,8 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         )
         await session.flush()
 
-        text_html, plans = await reporter.render_plans_status(session)
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        text_html, plans = await reporter.render_plans_status(session, display_tz=state.display_tz)
         msg = (
             f"✅ وضعیت پلن <b>{esc(plan.name)}</b> به‌صورت اتمیک به "
             f"<b>{plan_status_label(plan.status)}</b> تغییر یافت.\n\n{text_html}"
@@ -955,7 +968,8 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
 
     @router.on_callback("pl:cancel")
     async def cb_pl_cancel(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str) -> None:
-        text_html, plans = await reporter.render_plans_status(session)
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        text_html, plans = await reporter.render_plans_status(session, display_tz=state.display_tz)
         await _reply_or_edit(
             tg,
             ctx,
@@ -975,10 +989,11 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         alert = await session.get(SentAlert, alert_uuid)
         if alert is None:
             return
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
         detail_html = (
             f"{alert.text_body}\n\n"
             f"🔑 کلید یکتا: <code>{esc(alert.dedupe_key)}</code>\n"
-            f"🕒 زمان ثبت: <code>{fmt_ts(alert.created_at)}</code>"
+            f"🕒 زمان ثبت: <code>{fmt_ts(alert.created_at, tz_mode=state.display_tz)}</code>"
         )
         await _reply_or_edit(tg, ctx, detail_html, keyboards.settings_menu_kb("always"), edit=True)
 
@@ -1015,9 +1030,41 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         body = (
             "⚙️ <b>بخش ۵: تنظیمات، هشدارها و سلامت سرویس</b>\n\n"
             f"• حالت گزارش ۵ دقیقه‌ای: <b>{mode_fa}</b>\n"
+            f"• نمایش تاریخ/ساعت: <b>{display_tz_label(state.display_tz)}</b>\n"
             f"• فرمت خروجی پیش‌فرض: <code>{esc(state.export_format.upper())}</code>"
         )
         await _reply_or_edit(tg, ctx, body, keyboards.settings_menu_kb(state.report_5m_mode), edit=True)
+
+    @router.on_callback("tz:menu")
+    async def cb_tz_menu(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str) -> None:
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        body = (
+            "🕐 <b>تنظیم تاریخ / منطقه زمانی نمایش</b>\n\n"
+            "این تنظیم فقط روی <b>نمایش</b> تاریخ/ساعت در پیام‌ها و گزارش‌های ربات اثر دارد؛ "
+            "زمان داخلی موتور، پایگاه‌داده و کندل‌ها همچنان <b>UTC</b> می‌ماند.\n\n"
+            f"حالت فعلی: <b>{display_tz_label(state.display_tz)}</b>"
+        )
+        await _reply_or_edit(tg, ctx, body, keyboards.settings_datetime_kb(state.display_tz), edit=True)
+
+    @router.on_callback("tz:set:", prefix=True)
+    async def cb_tz_set(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, data: str) -> None:
+        mode = data[len("tz:set:") :]
+        if mode not in DISPLAY_TZ_MODES:
+            return
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        state.display_tz = mode
+        # Force the live window to re-render under the new display mode on the
+        # next refresh (its digest-skip would otherwise keep the old format).
+        state.last_rendered_hash = None
+        await session.flush()
+        await _reply_or_edit(
+            tg,
+            ctx,
+            f"✅ نمایش تاریخ/ساعت به <b>{display_tz_label(mode)}</b> تغییر یافت.\n"
+            "زمان داخلی موتور، پایگاه‌داده و کندل‌ها بدون تغییر همچنان UTC است.",
+            keyboards.settings_datetime_kb(mode),
+            edit=True,
+        )
 
     @router.on_callback("st:toggle_5m")
     async def cb_st_toggle_5m(
@@ -1058,7 +1105,10 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         else:
             lines = [f"🚨 <b>هشدارهای بحرانی فعال ({len(crit_rows)} مورد):</b>\n"]
             for a in crit_rows[:5]:
-                lines.append(f"• <code>{fmt_ts(a.created_at)}</code> — <code>{esc(a.dedupe_key)}</code>")
+                lines.append(
+                    f"• <code>{fmt_ts(a.created_at, tz_mode=state.display_tz)}</code> — "
+                    f"<code>{esc(a.dedupe_key)}</code>"
+                )
             body = "\n".join(lines)
         await _reply_or_edit(tg, ctx, body, keyboards.settings_menu_kb(state.report_5m_mode), edit=True)
 
@@ -1078,7 +1128,8 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
         ).scalar_one()
 
         err_txt = (
-            f"<code>{esc(redact_secrets(state.last_error_summary))}</code> ({fmt_ts(state.last_error_at)})"
+            f"<code>{esc(redact_secrets(state.last_error_summary))}</code> "
+            f"({fmt_ts(state.last_error_at, tz_mode=state.display_tz)})"
             if state.last_error_summary
             else "بدون خطا ✅"
         )
@@ -1227,7 +1278,7 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
     async def cmd_live(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _arg: str) -> None:
         now = datetime.now(UTC)
         state = await monitor.ensure_chat_state(session, ctx.chat_id)
-        rendered = await reporter.render_live_window(session, now=now)
+        rendered = await reporter.render_live_window(session, now=now, display_tz=state.display_tz)
         res = await tg.send_message(ctx.chat_id, rendered, reply_markup=keyboards.live_window_inline_kb())
         stable_lines = [ln for ln in rendered.splitlines() if not ln.startswith("🕒 آخرین بروزرسانی:")]
         state.live_message_id = res.message_id
@@ -1237,8 +1288,11 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
 
     @router.on_command("watchlist")
     async def cmd_watchlist(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _arg: str) -> None:
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
         rows, has_sig = await reporter.scan_watchlist(session)
-        report_html = reporter.render_5m_scan_report(rows, has_sig, compact_when_idle=False)
+        report_html = reporter.render_5m_scan_report(
+            rows, has_sig, compact_when_idle=False, display_tz=state.display_tz
+        )
         await tg.send_message(ctx.chat_id, report_html, reply_markup=keyboards.watch_menu_kb())
 
     @router.on_command("health")

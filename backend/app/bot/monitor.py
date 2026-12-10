@@ -60,6 +60,7 @@ async def ensure_chat_state(session: AsyncSession, chat_id: int) -> LiveWindowSt
             instant_trade_alerts=True,
             report_5m_mode="always",
             export_format="csv",
+            display_tz="utc",
             pending_payload={},
             last_update_id=0,
         )
@@ -135,12 +136,6 @@ async def collect_fill_alerts(
                 if w["asset"] == acc.quote_asset:
                     cash_rem = Decimal(w["available"])
 
-        body = reporter.render_fill_alert(
-            trade,
-            cash_remaining=cash_rem,
-            equity_now=eq_now,
-            quote_asset=quote_asset,
-        )
         dedupe = f"fill:{trade.fill_id}:{trade.client_order_id}"
         markup = keyboards.kb(
             [
@@ -155,6 +150,15 @@ async def collect_fill_alerts(
             state = await ensure_chat_state(session, chat_id)
             if not state.instant_trade_alerts:
                 continue
+            # Render per chat so the fill timestamp honours that chat's
+            # display-only timezone preference (engine time is untouched).
+            body = reporter.render_fill_alert(
+                trade,
+                cash_remaining=cash_rem,
+                equity_now=eq_now,
+                quote_asset=quote_asset,
+                display_tz=state.display_tz,
+            )
             row = await enqueue_alert(
                 session,
                 chat_id=chat_id,
@@ -194,13 +198,16 @@ async def collect_critical_alerts(
             )
         ).scalar_one_or_none()
         dedupe = f"crit:quarantined:{ds.id}:{ds.content_revision}"
-        text_body = (
-            "🚨 <b>هشدار بحرانی سیستم: قرنطینه دیتاست</b>\n\n"
-            f"دیتاست: <b>{esc(ds.name)}</b> (<code>{esc(ds.symbol)}</code> - {esc(ds.timeframe)})\n"
-            f"وضعیت: {reason_label('dataset_quarantined')}\n"
-            f"زمان تشخیص: <code>{fmt_ts(now)}</code>"
-        )
         for chat_id in sorted(admin_ids):
+            # Timestamps render with THIS chat's display preference (display
+            # only — stored alert text never feeds back into engine/DB time).
+            chat_state = await ensure_chat_state(session, chat_id)
+            text_body = (
+                "🚨 <b>هشدار بحرانی سیستم: قرنطینه دیتاست</b>\n\n"
+                f"دیتاست: <b>{esc(ds.name)}</b> (<code>{esc(ds.symbol)}</code> - {esc(ds.timeframe)})\n"
+                f"وضعیت: {reason_label('dataset_quarantined')}\n"
+                f"زمان تشخیص: <code>{fmt_ts(now, tz_mode=chat_state.display_tz)}</code>"
+            )
             alert = await enqueue_alert(
                 session,
                 chat_id=chat_id,
@@ -242,14 +249,15 @@ async def collect_critical_alerts(
         ).scalar_one_or_none()
         sym = rec.payload.get("symbol", "—")
         dedupe = f"crit:decision:{rec.id}"
-        text_body = (
-            "🚨 <b>هشدار بحرانی سیستم معاملاتی (PAPER)</b>\n\n"
-            f"علت: <b>{reason_label(rec.reason)}</b>\n"
-            f"نماد مرتبط: <code>{esc(sym)}</code>\n"
-            f"پلن مرتبط: <b>{esc(plan_row.name) if plan_row else '—'}</b>\n"
-            f"زمان ثبت: <code>{fmt_ts(rec.created_at)}</code>"
-        )
         for chat_id in sorted(admin_ids):
+            chat_state = await ensure_chat_state(session, chat_id)
+            text_body = (
+                "🚨 <b>هشدار بحرانی سیستم معاملاتی (PAPER)</b>\n\n"
+                f"علت: <b>{reason_label(rec.reason)}</b>\n"
+                f"نماد مرتبط: <code>{esc(sym)}</code>\n"
+                f"پلن مرتبط: <b>{esc(plan_row.name) if plan_row else '—'}</b>\n"
+                f"زمان ثبت: <code>{fmt_ts(rec.created_at, tz_mode=chat_state.display_tz)}</code>"
+            )
             alert = await enqueue_alert(
                 session,
                 chat_id=chat_id,
@@ -281,14 +289,15 @@ async def collect_critical_alerts(
         age = int((now - quote.as_of).total_seconds())
         if age > MAX_QUOTE_AGE_SECONDS * 3:
             dedupe = f"crit:stale_quote:{plan.id}:{leg.symbol}:{slot_15m.isoformat()}"
-            text_body = (
-                "🚨 <b>هشدار بحرانی: توقف/کهنگی فید قیمت</b>\n\n"
-                f"نماد: <b>{esc(leg.symbol)}</b> ({esc(acc.exchange_code)})\n"
-                f"پلن فعال: <b>{esc(plan.name)}</b>\n"
-                f"تأخیر قیمت: <code>{age}</code> ثانیه\n"
-                f"آخرین قیمت ثبت‌شده: <code>{fmt_ts(quote.as_of)}</code>"
-            )
             for chat_id in sorted(admin_ids):
+                chat_state = await ensure_chat_state(session, chat_id)
+                text_body = (
+                    "🚨 <b>هشدار بحرانی: توقف/کهنگی فید قیمت</b>\n\n"
+                    f"نماد: <b>{esc(leg.symbol)}</b> ({esc(acc.exchange_code)})\n"
+                    f"پلن فعال: <b>{esc(plan.name)}</b>\n"
+                    f"تأخیر قیمت: <code>{age}</code> ثانیه\n"
+                    f"آخرین قیمت ثبت‌شده: <code>{fmt_ts(quote.as_of, tz_mode=chat_state.display_tz)}</code>"
+                )
                 alert = await enqueue_alert(
                     session,
                     chat_id=chat_id,
@@ -375,7 +384,6 @@ async def collect_5m_watchlist_report(
         return 0
 
     rows, has_signal = await reporter.scan_watchlist(session, now=now)
-    full_text = reporter.render_5m_scan_report(rows, has_signal, compact_when_idle=True, now=now)
     markup = keyboards.kb(
         [
             [("👁 مشاهده دیده‌بان", "wl:list"), ("⚡ بررسی مجدد", "wl:scan")],
@@ -386,6 +394,10 @@ async def collect_5m_watchlist_report(
         state.last_5m_slot = slot
         if state.report_5m_mode == "signals_only" and not has_signal:
             continue
+        # Render per chat so timestamps follow that chat's display preference.
+        full_text = reporter.render_5m_scan_report(
+            rows, has_signal, compact_when_idle=True, now=now, display_tz=state.display_tz
+        )
         dedupe = f"scan5m:{slot.isoformat()}"
         row = await enqueue_alert(
             session,
@@ -478,11 +490,6 @@ async def refresh_active_live_windows(
     if not states:
         return 0
 
-    rendered = await reporter.render_live_window(session, now=now)
-    # Hash content excluding timestamp line so we avoid redundant edits when nothing changed
-    stable_lines = [line for line in rendered.splitlines() if not line.startswith("🕒 آخرین بروزرسانی:")]
-    digest = hashlib.sha256("\n".join(stable_lines).encode("utf-8")).hexdigest()
-
     updated = 0
     for state in states:
         if state.live_message_id is None:
@@ -492,6 +499,13 @@ async def refresh_active_live_windows(
             and (now - state.last_refreshed_at).total_seconds() < min_interval_seconds
         ):
             continue
+        # Render per chat: display-only timezone is a per-chat preference.
+        # Hash excludes the timestamp line so a tz change alone never counts
+        # as content churn — but tz:set clears last_rendered_hash so the next
+        # refresh re-renders under the new mode.
+        rendered = await reporter.render_live_window(session, now=now, display_tz=state.display_tz)
+        stable_lines = [line for line in rendered.splitlines() if not line.startswith("🕒 آخرین بروزرسانی:")]
+        digest = hashlib.sha256("\n".join(stable_lines).encode("utf-8")).hexdigest()
         if state.last_rendered_hash == digest:
             state.last_refreshed_at = now
             continue

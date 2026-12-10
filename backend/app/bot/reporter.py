@@ -492,6 +492,7 @@ def render_5m_scan_report(
     *,
     compact_when_idle: bool = True,
     now: datetime | None = None,
+    display_tz: str = "utc",
 ) -> str:
     now = now or datetime.now(UTC)
     if compact_when_idle and not has_signal:
@@ -509,11 +510,11 @@ def render_5m_scan_report(
         if rejected_notes:
             extra = "\n⚠️ محدودیت‌ها: " + " | ".join(rejected_notes[:3])
         return (
-            f"⏱ <b>پایش ۵ دقیقه‌ای دیده‌بان</b> ({fmt_ts(now)})\n"
+            f"⏱ <b>پایش ۵ دقیقه‌ای دیده‌بان</b> ({fmt_ts(now, tz_mode=display_tz)})\n"
             f"وضعیت: بدون سیگنال جدید (HOLD) روی [{syms}].{extra}"
         )
 
-    lines = [f"📡 <b>گزارش پایش دیده‌بان در افق‌های زمانی</b>\n🕒 {fmt_ts(now)}\n"]
+    lines = [f"📡 <b>گزارش پایش دیده‌بان در افق‌های زمانی</b>\n🕒 {fmt_ts(now, tz_mode=display_tz)}\n"]
     badge_map = {
         "BUY": "🟢 خرید (BUY)",
         "SELL": "🔴 فروش (SELL)",
@@ -790,7 +791,9 @@ def render_performance_breakdown(snap: PerformanceSnapshot) -> str:
     return "\n".join(lines)
 
 
-async def render_live_window(session: AsyncSession, *, now: datetime | None = None) -> str:
+async def render_live_window(
+    session: AsyncSession, *, now: datetime | None = None, display_tz: str = "utc"
+) -> str:
     now = now or datetime.now(UTC)
     snap = await compute_performance(session)
     trades = await fetch_trades(session, limit=8)
@@ -804,7 +807,7 @@ async def render_live_window(session: AsyncSession, *, now: datetime | None = No
     pnl_icon = "🟢" if snap.net_pnl >= ZERO else "🔴"
     lines = [
         "🖥 <b>پنجره زنده تمام معاملات (Live Trades Monitor)</b>",
-        f"🕒 آخرین بروزرسانی: <code>{fmt_ts(now)}</code>\n",
+        f"🕒 آخرین بروزرسانی: <code>{fmt_ts(now, tz_mode=display_tz)}</code>\n",
         f"💎 سرمایه کل (Equity): <code>{fmt_decimal(snap.current_equity)}</code> {q}",
         f"💶 مانده نقد آزاد: <code>{fmt_decimal(snap.cash_available)}</code> {q}",
         f"{pnl_icon} سود/زیان خالص: <code>{fmt_decimal(snap.net_pnl, signed=True)}</code> {q} "
@@ -842,6 +845,7 @@ def render_fill_alert(
     cash_remaining: Decimal,
     equity_now: Decimal,
     quote_asset: str,
+    display_tz: str = "utc",
 ) -> str:
     side_fa = "🟢 خرید آزمایشی (BUY)" if trade.side == "BUY" else "🔴 فروش آزمایشی (SELL)"
     q = esc(quote_asset)
@@ -866,11 +870,13 @@ def render_fill_alert(
         f"💶 موجودی نقد باقی‌مانده: <code>{fmt_decimal(cash_remaining)}</code> {q}\n"
         f"💎 سرمایه کل حساب (Equity): <code>{fmt_decimal(equity_now)}</code> {q}\n"
         f"🆔 شناسه سفارش: <code>{esc(trade.client_order_id)}</code>\n"
-        f"🕒 زمان: <code>{fmt_ts(trade.filled_at)}</code>"
+        f"🕒 زمان: <code>{fmt_ts(trade.filled_at, tz_mode=display_tz)}</code>"
     )
 
 
-async def render_plans_status(session: AsyncSession) -> tuple[str, list[PaperPlan]]:
+async def render_plans_status(
+    session: AsyncSession, *, display_tz: str = "utc"
+) -> tuple[str, list[PaperPlan]]:
     plans = list(
         (await session.execute(select(PaperPlan).order_by(PaperPlan.created_at.desc()).limit(20)))
         .scalars()
@@ -904,12 +910,13 @@ async def render_plans_status(session: AsyncSession) -> tuple[str, list[PaperPla
             lines.append(f"  • علت توقف: {esc(p.halt_reason)}")
         if last_cycle:
             lines.append(
-                f"  • آخرین چرخه: <code>{fmt_ts(last_cycle.bar_ts)}</code> ({esc(last_cycle.status)})"
+                f"  • آخرین چرخه: <code>{fmt_ts(last_cycle.bar_ts, tz_mode=display_tz)}</code> "
+                f"({esc(last_cycle.status)})"
             )
     return "\n".join(lines), plans
 
 
-async def render_rejections_report(session: AsyncSession, limit: int = 15) -> str:
+async def render_rejections_report(session: AsyncSession, limit: int = 15, *, display_tz: str = "utc") -> str:
     rows = list(
         (
             await session.execute(
@@ -935,7 +942,7 @@ async def render_rejections_report(session: AsyncSession, limit: int = 15) -> st
         lines.append(
             f"• <b>{esc(sym)}</b> (<code>{esc(strat)}</code>)\n"
             f"  علت: {reason_label(rec.reason)}\n"
-            f"  زمان: <code>{fmt_ts(rec.created_at)}</code>"
+            f"  زمان: <code>{fmt_ts(rec.created_at, tz_mode=display_tz)}</code>"
         )
     return "\n".join(lines)
 

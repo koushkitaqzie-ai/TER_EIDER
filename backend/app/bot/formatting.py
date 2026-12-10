@@ -9,8 +9,24 @@ Rule 19: All dynamic text is escaped with `html.escape` before Telegram HTML sen
 import html
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
+from zoneinfo import ZoneInfo
 
 from app.core.decimals import ZERO
+
+# Display-only timezone: applied at RENDER time only. Engine, database and
+# candle timestamps remain UTC by contract (fmt_ts never changes storage).
+TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+DISPLAY_TZ_MODES: tuple[str, ...] = ("utc", "tehran", "both")
+_DISPLAY_TZ_LABELS: dict[str, str] = {
+    "utc": "فقط UTC",
+    "tehran": "فقط تهران (Asia/Tehran)",
+    "both": "هر دو (UTC و تهران کنار هم)",
+}
+
+
+def display_tz_label(mode: str | None) -> str:
+    """Persian label for a display-tz mode; unknown values fall back to UTC."""
+    return _DISPLAY_TZ_LABELS.get(mode or "", _DISPLAY_TZ_LABELS["utc"])
 
 
 def esc(value: object) -> str:
@@ -53,11 +69,25 @@ def fmt_pct(value: Decimal, *, signed: bool = False) -> str:
     return f"{prefix}{format(quantized, 'f')}%"
 
 
-def fmt_ts(ts: datetime | None) -> str:
+def fmt_ts(ts: datetime | None, *, tz_mode: str = "utc") -> str:
+    """Format a timestamp for display only (Rule 13/19-safe, no float).
+
+    tz_mode: "utc" -> ``2026-01-01 12:00:00 UTC``
+             "tehran" -> ``2026-01-01 15:30:00 Tehran`` (Asia/Tehran, display only)
+             "both" -> both labels side by side.
+    Naive inputs are treated as UTC (engine/DB contract); conversion happens
+    only here, at render time — stored and internal time never changes.
+    """
     if ts is None:
         return "—"
     aware = ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
-    return aware.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    utc_part = aware.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    if tz_mode == "tehran":
+        return aware.astimezone(TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S") + " Tehran"
+    if tz_mode == "both":
+        tehran_part = aware.astimezone(TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S") + " Tehran"
+        return f"{utc_part} | {tehran_part}"
+    return utc_part
 
 
 REJECT_REASON_FA: dict[str, str] = {
