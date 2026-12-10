@@ -1,0 +1,52 @@
+name: Forensic quick exit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  report:
+    name: Read-only forensic (ATOM/USDT quick exit)
+    environment: paper-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install backend runtime
+        run: pip install -r backend/requirements.txt
+
+      - name: Collect forensic data
+        env:
+          CTS_ENV: production
+          CTS_DATABASE_URL: ${{ secrets.CTS_DATABASE_URL }}
+          CTS_SECRET_KEY: ${{ secrets.CTS_SECRET_KEY }}
+        run: |
+          cd backend
+          python -m scripts.forensic_quick_exit --out /tmp/forensic.md
+
+      - name: Publish report as issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f /tmp/forensic.md ]; then
+            echo "# Forensic quick exit" > /tmp/forensic.md
+            echo "" >> /tmp/forensic.md
+            echo "Step \`Collect forensic data\` produced no report file - check the Actions run." >> /tmp/forensic.md
+          fi
+          NUM=$(gh issue list --state all --search "Forensic quick exit in:title" --json number -q '.[0].number' | head -1)
+          if [ -n "$NUM" ]; then
+            gh issue edit "$NUM" --body-file /tmp/forensic.md
+          else
+            gh issue create --title "Forensic quick exit ATOM/USDT" --body-file /tmp/forensic.md
+          fi
