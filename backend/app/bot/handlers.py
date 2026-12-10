@@ -30,10 +30,16 @@ from app.bot import keyboards, monitor, reporter, watchlist
 from app.bot.config import redact_secrets
 from app.bot.formatting import (
     DISPLAY_TZ_MODES,
+    REPORT_CONTENT_LABELS,
+    REPORT_CONTENT_MODES,
+    TEHRAN_TZ,
     display_tz_label,
     esc,
     fmt_decimal,
+    fmt_interval_fa,
     fmt_ts,
+    parse_report_interval,
+    parse_report_start,
     plan_status_label,
 )
 from app.bot.telegram_client import TelegramClient, TelegramMessageResult, TelegramTransportError
@@ -382,6 +388,62 @@ def _parse_wallet_amount(raw: str) -> Decimal | None:
     if not value.is_finite() or value <= 0 or value > Decimal("10000000"):
         return None
     return value
+
+
+_REPORT_INTERVAL_PROMPT = (
+    "⏱ <b>بازهٔ ارسال گزارش دوره‌ای</b>\n\n"
+    "یک عدد صحیح بین <code>۱</code> تا <code>۱۰۰۸۰</code> وارد کنید (به دقیقه):\n"
+    "• <code>5</code> = هر ۵ دقیقه | <code>60</code> = هر ۱ ساعت | <code>720</code> = هر ۱۲ ساعت\n"
+    "• <code>1440</code> = هر ۱ روز | <code>3600</code> = هر ۲ روز و ۱۲ ساعت\n\n"
+    "در صورت ورود نامعتبر، همین صفحه با پیام خطا باقی می‌ماند."
+)
+
+_REPORT_START_PROMPT = (
+    "🕐 <b>ساعت شروع حلقهٔ گزارش</b>\n\n"
+    "قالب ۲۴ ساعته <code>HH:MM</code> با مثال <code>16:55</code> یا <code>09:00</code>.\n"
+    "فقط ساعت هم پذیرفته می‌شود: <code>16</code> ← 16:00 و <code>4</code> ← 04:00 "
+    "(ساعت انتخاب‌شده صریحاً نمایش داده می‌شود تا ابهام صبح/عصر نماند).\n"
+    "بازهٔ مجاز: <code>00:00</code> تا <code>23:59</code> (زمان داخلی سیستم: UTC)."
+)
+
+
+def _report_input_kb() -> dict[str, Any]:
+    """Cancel / back buttons shown while a report-settings text input is pending."""
+    return keyboards.kb(
+        [
+            [("❌ انصراف", "input:cancel")],
+            [("⬅️ بازگشت به تنظیمات گزارش", "st:report")],
+        ]
+    )
+
+
+def _report_settings_body(state: LiveWindowState) -> str:
+    """Live status of the periodic-report settings (all display-only)."""
+    mode_fa = "ارسال دوره‌ای" if state.report_5m_mode == "always" else "فقط هنگام سیگنال/تغییر"
+    interval_fa = fmt_interval_fa(state.report_interval_minutes)
+    try:
+        hour_s, minute_s = state.report_start_time.split(":")
+        start_dt = datetime.now(UTC).replace(hour=int(hour_s), minute=int(minute_s), second=0, microsecond=0)
+        tehran = start_dt.astimezone(TEHRAN_TZ).strftime("%H:%M")
+    except (ValueError, AttributeError):
+        tehran = "--:--"
+    start_line = f"<code>{esc(state.report_start_time)} UTC</code>"
+    if state.display_tz == "tehran":
+        start_line = f"<code>{tehran} تهران</code> (معادل UTC: <code>{esc(state.report_start_time)}</code>)"
+    elif state.display_tz == "both":
+        start_line = f"<code>{esc(state.report_start_time)} UTC</code> | <code>{tehran} تهران</code>"
+    content_fa = REPORT_CONTENT_LABELS.get(state.report_content, esc(state.report_content))
+    status_fa = "متوقف ⏸️" if state.report_paused else "فعال ✅"
+    return (
+        "📊 <b>تنظیمات گزارش دوره‌ای / ۵ دقیقه‌ای</b>\n\n"
+        f"• حالت ارسال: <b>{mode_fa}</b>\n"
+        f"• بازه: <b>{interval_fa}</b> (<code>{state.report_interval_minutes}</code> دقیقه)\n"
+        f"• ساعت شروع حلقه: {start_line}\n"
+        f"• محتوای هر پیام: <b>{content_fa}</b>\n"
+        f"• وضعیت: <b>{status_fa}</b>\n\n"
+        "ℹ️ این تنظیمات فقط زمان و محتوای گزارش‌های تلگرام را تغییر می‌دهند؛ "
+        "چرخهٔ معاملات، کندل‌ها، گاردها و حالت PAPER دست‌نخورده می‌مانند."
+    )
 
 
 def build_router(admin_ids: frozenset[int]) -> BotRouter:
@@ -1081,6 +1143,115 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
             edit=True,
         )
 
+    # =========================================================================
+    # PERIODIC-REPORT SETTINGS SUBMENU (st:report*)
+    # REPORT-ONLY: schedules/shapes Telegram reports. Never touches the
+    # trading cycle, candle ingestion, guards or PAPER execution, and never
+    # changes internal/DB time (loop start is a UTC anchor rendered per the
+    # chat's display preference). Schedule-affecting changes re-anchor
+    # `last_5m_slot` (None) so no burst of reports is ever sent.
+    # =========================================================================
+    @router.on_callback("st:report")
+    async def cb_st_report(
+        session: AsyncSession,
+        tg: TelegramClient,
+        ctx: UpdateContext,
+        _data: str,
+    ) -> None:
+        state = await _clear_input_mode(session, ctx.chat_id)
+        await _reply_or_edit(
+            tg, ctx, _report_settings_body(state), keyboards.settings_report_kb(state), edit=True
+        )
+
+    @router.on_callback("st:report:mode")
+    async def cb_st_report_mode(
+        session: AsyncSession,
+        tg: TelegramClient,
+        ctx: UpdateContext,
+        _data: str,
+    ) -> None:
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        state.report_5m_mode = "signals_only" if state.report_5m_mode == "always" else "always"
+        await _reply_or_edit(
+            tg, ctx, _report_settings_body(state), keyboards.settings_report_kb(state), edit=True
+        )
+
+    @router.on_callback("st:report:pause")
+    async def cb_st_report_pause(
+        session: AsyncSession,
+        tg: TelegramClient,
+        ctx: UpdateContext,
+        _data: str,
+    ) -> None:
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        state.report_paused = not state.report_paused
+        if not state.report_paused:
+            # Resuming re-anchors the schedule: the first report lands on the
+            # next boundary instead of replaying everything missed while paused.
+            state.last_5m_slot = None
+        await _reply_or_edit(
+            tg, ctx, _report_settings_body(state), keyboards.settings_report_kb(state), edit=True
+        )
+
+    @router.on_callback("st:report:interval")
+    async def cb_st_report_interval(
+        session: AsyncSession,
+        tg: TelegramClient,
+        ctx: UpdateContext,
+        _data: str,
+    ) -> None:
+        state = await _clear_input_mode(session, ctx.chat_id)
+        state.awaiting_input = "report_interval"
+        state.pending_payload = {}
+        await _reply_or_edit(tg, ctx, _REPORT_INTERVAL_PROMPT, _report_input_kb(), edit=True)
+
+    @router.on_callback("st:report:start")
+    async def cb_st_report_start(
+        session: AsyncSession,
+        tg: TelegramClient,
+        ctx: UpdateContext,
+        _data: str,
+    ) -> None:
+        state = await _clear_input_mode(session, ctx.chat_id)
+        state.awaiting_input = "report_start_time"
+        state.pending_payload = {}
+        await _reply_or_edit(tg, ctx, _REPORT_START_PROMPT, _report_input_kb(), edit=True)
+
+    @router.on_callback("st:report:content:", prefix=True)
+    async def cb_st_report_content(
+        session: AsyncSession,
+        tg: TelegramClient,
+        ctx: UpdateContext,
+        data: str,
+    ) -> None:
+        content = data.removeprefix("st:report:content:")
+        if content not in REPORT_CONTENT_MODES:
+            return
+        state = await monitor.ensure_chat_state(session, ctx.chat_id)
+        state.report_content = content
+        # Content switch only changes what a due slot renders; the schedule
+        # grid stays put (no last_5m_slot reset) so timing is unaffected.
+        await _reply_or_edit(
+            tg, ctx, _report_settings_body(state), keyboards.settings_report_kb(state), edit=True
+        )
+
+    @router.on_callback("st:report:reset")
+    async def cb_st_report_reset(
+        session: AsyncSession,
+        tg: TelegramClient,
+        ctx: UpdateContext,
+        _data: str,
+    ) -> None:
+        state = await _clear_input_mode(session, ctx.chat_id)
+        state.report_5m_mode = "always"
+        state.report_interval_minutes = 5
+        state.report_start_time = "00:00"
+        state.report_content = "all_signals"
+        state.report_paused = False
+        state.last_5m_slot = None  # re-anchor after a schedule reset
+        body = "♻️ تنظیمات گزارش به پیش‌فرض بازنشانی شد.\n\n" + _report_settings_body(state)
+        await _reply_or_edit(tg, ctx, body, keyboards.settings_report_kb(state), edit=True)
+
     @router.on_callback("st:alerts")
     async def cb_st_alerts(session: AsyncSession, tg: TelegramClient, ctx: UpdateContext, _data: str) -> None:
         state = await monitor.ensure_chat_state(session, ctx.chat_id)
@@ -1401,6 +1572,68 @@ def build_router(admin_ids: frozenset[int]) -> BotRouter:
                 ctx.chat_id,
                 confirm,
                 reply_markup=keyboards.wallet_reset_confirm_kb(),
+            )
+            return
+
+        if mode == "report_interval":
+            minutes = parse_report_interval(text_in)
+            if minutes is None:
+                # Invalid input: show a clear error and STAY in the same
+                # awaiting state so the owner can simply retype.
+                await tg.send_message(
+                    ctx.chat_id,
+                    "⚠️ بازه نامعتبر است: یک عدد صحیح بین <code>۱</code> تا <code>۱۰۰۸۰</code> "
+                    "وارد کنید (مثال: <code>5</code>، <code>60</code>، <code>1440</code> یا "
+                    "<code>3600</code>).",
+                    reply_markup=_report_input_kb(),
+                )
+                return
+            state.report_interval_minutes = minutes
+            state.last_5m_slot = None  # schedule change: re-anchor, never a burst
+            state.awaiting_input = None
+            state.pending_payload = {}
+            await tg.send_message(
+                ctx.chat_id,
+                f"✅ بازهٔ ارسال گزارش تنظیم شد: <b>{fmt_interval_fa(minutes)}</b> "
+                f"(<code>{minutes}</code> دقیقه).\n"
+                "گزارش بعدی از مرز تازهٔ همین بازه ارسال می‌شود.",
+                reply_markup=keyboards.settings_report_kb(state),
+            )
+            return
+
+        if mode == "report_start_time":
+            start = parse_report_start(text_in)
+            if start is None:
+                await tg.send_message(
+                    ctx.chat_id,
+                    "⚠️ ساعت نامعتبر است: قالب <code>HH:MM</code> در بازهٔ <code>00:00</code> تا "
+                    "<code>23:59</code> (مثال: <code>16:55</code> یا <code>09:00</code>) یا فقط "
+                    "ساعت (مثال: <code>16</code> ← 16:00 و <code>4</code> ← 04:00).",
+                    reply_markup=_report_input_kb(),
+                )
+                return
+            state.report_start_time = start
+            state.last_5m_slot = None  # schedule change: re-anchor, never a burst
+            state.awaiting_input = None
+            state.pending_payload = {}
+            try:
+                hour_s, minute_s = start.split(":")
+                start_dt = datetime.now(UTC).replace(
+                    hour=int(hour_s), minute=int(minute_s), second=0, microsecond=0
+                )
+                tehran = start_dt.astimezone(TEHRAN_TZ).strftime("%H:%M")
+            except (ValueError, AttributeError):  # pragma: no cover - parser guarantees format
+                tehran = ""
+            confirm = (
+                f"✅ ساعت شروع حلقه تنظیم شد — ساعت انتخاب‌شده: <b>{esc(start)}</b> (به وقت UTC، ۲۴ ساعته)."
+            )
+            if tehran and state.display_tz in ("tehran", "both"):
+                confirm += f"\nمعادل تهران: <b>{esc(tehran)}</b>."
+            confirm += "\nگزارش بعدی از مرز تازهٔ همین حلقه ارسال می‌شود."
+            await tg.send_message(
+                ctx.chat_id,
+                confirm,
+                reply_markup=keyboards.settings_report_kb(state),
             )
             return
 
